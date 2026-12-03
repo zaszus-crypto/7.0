@@ -36,7 +36,23 @@ jobs:
     name: Run bot cycle
     runs-on: ubuntu-latest
     timeout-minutes: 6
-
+      - name: Reset strategy cache (one-time)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DB_PATH: trading_signals.db
+        run: |
+          if [ -f trading_signals.db ]; then
+            python -c "
+import sqlite3, os
+db = os.getenv('DB_PATH', 'trading_signals.db')
+c = sqlite3.connect(db)
+n = c.execute(\"DELETE FROM bot_state WHERE key LIKE 'strat_%'\").rowcount
+c.commit(); c.close()
+print(f'✅ Reset {n} cache keys')
+"
+          else
+            echo "DB belum ada — tidak perlu reset"
+          fi
     steps:
       - name: Checkout
         uses: actions/checkout@v4
