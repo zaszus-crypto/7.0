@@ -1,0 +1,132 @@
+name: XAUUSD V7.1 Triple-Edge Signal Bot
+
+on:
+  schedule:
+    # Jalan 2 menit setelah penutupan bar M15 (Senin-Jumat + pembukaan Minggu UTC)
+    - cron: "2,17,32,47 * * * 0-5"
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "Mode eksekusi manual"
+        required: true
+        default: "normal"
+        type: choice
+        options:
+          - normal
+          - validate_only
+          - force_revalidate
+          - reset_cache
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xauusd-v7-bot-runtime
+  cancel-in-progress: false
+
+jobs:
+  run-signal-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-xauusd-v7-1
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy matplotlib python-dotenv
+
+      - name: Restore bot state & SQLite DB
+        id: restore-state
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: xauusd-v7-state-${{ github.run_id }}
+          restore-keys: |
+            xauusd-v7-state-
+
+      - name: Ensure data directory exists
+        run: mkdir -p data
+
+      - name: Run XAUUSD V7.1 Bot
+        env:
+          # Secrets (atur di GitHub Settings -> Secrets and variables -> Actions -> Secrets)
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_ALLOWED_CHATS: ${{ secrets.TELEGRAM_ALLOWED_CHATS }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+          # Konfigurasi Akun & Risiko (opsional override via GitHub Variables)
+          ACCOUNT_TYPE: ${{ vars.ACCOUNT_TYPE || 'CENT' }}
+          ACCOUNT_BALANCE_USD: ${{ vars.ACCOUNT_BALANCE_USD || '28.24' }}
+          RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT || '1.5' }}
+          MAX_ACTUAL_RISK_PCT: ${{ vars.MAX_ACTUAL_RISK_PCT || '3.0' }}
+          MAX_MARGIN_USAGE_PCT: ${{ vars.MAX_MARGIN_USAGE_PCT || '40.0' }}
+          MAX_DAILY_SIGNALS_TOTAL: ${{ vars.MAX_DAILY_SIGNALS_TOTAL || '6' }}
+          SYMBOL_CONFLICT_MINUTES: ${{ vars.SYMBOL_CONFLICT_MINUTES || '60' }}
+          SPREAD_PTS_XAUUSD: ${{ vars.SPREAD_PTS_XAUUSD || '42' }}
+          SLIPPAGE_PTS_XAUUSD: ${{ vars.SLIPPAGE_PTS_XAUUSD || '15' }}
+
+          # Konfigurasi Validasi & Filter
+          ENFORCE_OOS_GATE: ${{ vars.ENFORCE_OOS_GATE || 'true' }}
+          ENABLE_NEWS_BLACKOUT: ${{ vars.ENABLE_NEWS_BLACKOUT || 'true' }}
+          STRICT_EURUSD_FILTER: ${{ vars.STRICT_EURUSD_FILTER || 'false' }}
+          DB_PATH: data/trading_signals.db
+          CHART_PATH: data/backtest_performance.png
+        run: |
+          MODE="${{ github.event.inputs.run_mode || 'normal' }}"
+          if [ "$MODE" = "validate_only" ]; then
+            python3 xauusd_v7.py --validate-only
+          elif [ "$MODE" = "force_revalidate" ]; then
+            python3 xauusd_v7.py --once --force-revalidate
+          elif [ "$MODE" = "reset_cache" ]; then
+            python3 xauusd_v7.py --reset-strategy-cache
+          else
+            python3 bot.py --once
+          fi
+
+      - name: Checkpoint SQLite WAL before caching
+        if: always()
+        run: |
+          python3 - << 'EOF'
+          import os, sqlite3
+          db = "data/trading_signals.db"
+          if os.path.exists(db):
+              conn = sqlite3.connect(db, timeout=30.0)
+              conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+              conn.close()
+              print("SQLite WAL checkpoint complete.")
+          EOF
+
+      - name: Save bot state & SQLite DB
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: xauusd-v7-state-${{ github.run_id }}
+
+      - name: Upload equity chart & DB snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xauusd-v7-artifacts-${{ github.run_number }}
+          path: |
+            data/backtest_performance.png
+            data/trading_signals.db
+          if-no-files-found: ignore
+          retention-days: 7
