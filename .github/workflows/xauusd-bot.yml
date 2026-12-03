@@ -1,0 +1,129 @@
+name: XAUUSD V7.0 — Triple-Edge Bot
+
+on:
+  # Jadwal: tiap 5 menit saat sesi London+NY (Senin–Jumat)
+  # Cron pakai UTC. 07:00–21:00 UTC = London+NY overlap.
+  schedule:
+    - cron: "*/5 7-21 * * 1-5"     # weekday, sesi aktif
+    - cron: "*/15 22-23 * * 1-4"   # late NY session
+  # Manual trigger
+  workflow_dispatch:
+    inputs:
+      validate_only:
+        description: "Hanya validasi strategy (tanpa emit signal)"
+        type: boolean
+        default: false
+      debug:
+        description: "Debug logging"
+        type: boolean
+        default: false
+
+# Cegah run bertumpuk kalau run sebelumnya belum selesai
+concurrency:
+  group: xauusd-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  MPLBACKEND: "Agg"
+
+jobs:
+  run-bot:
+    name: Run bot cycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests>=2.31.0 pandas>=2.0.0 numpy>=1.24.0 matplotlib>=3.7.0
+
+      - name: Restore bot state (DB + chart) from cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            trading_signals.db
+            trading_signals.db-wal
+            trading_signals.db-shm
+            backtest_performance.png
+          key: xauusd-state-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            xauusd-state-${{ github.ref_name }}-
+
+      - name: Run bot (single cycle)
+        env:
+          TELEGRAM_BOT_TOKEN:   ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:     ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL:  ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ACCOUNT_TYPE:         ${{ vars.ACCOUNT_TYPE || 'CENT' }}
+          ACCOUNT_BALANCE_USD:  ${{ vars.ACCOUNT_BALANCE_USD || '100' }}
+          RISK_PER_TRADE_PCT:   ${{ vars.RISK_PER_TRADE_PCT || '1.5' }}
+          MAX_ACTUAL_RISK_PCT:  ${{ vars.MAX_ACTUAL_RISK_PCT || '3.0' }}
+          ENFORCE_OOS_GATE:     ${{ vars.ENFORCE_OOS_GATE || 'true' }}
+          ENABLE_NEWS_BLACKOUT: ${{ vars.ENABLE_NEWS_BLACKOUT || 'true' }}
+          DB_PATH:              trading_signals.db
+          CHART_PATH:           backtest_performance.png
+        run: |
+          ARGS="--once"
+          if [ "${{ inputs.validate_only }}" = "true" ]; then
+            ARGS="--validate-only"
+          fi
+          echo "▶ python xauusd_v7.py $ARGS"
+          python xauusd_v7.py $ARGS
+
+      - name: Upload chart & DB as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-output-${{ github.run_id }}
+          path: |
+            backtest_performance.png
+            trading_signals.db
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save bot state to cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            trading_signals.db
+            trading_signals.db-wal
+            trading_signals.db-shm
+            backtest_performance.png
+          key: xauusd-state-${{ github.ref_name }}-${{ github.run_id }}
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## 🤖 XAUUSD Bot — Run Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Trigger | \`${{ github.event_name }}\` |"
+            echo "| Branch | \`${{ github.ref_name }}\` |"
+            echo "| Mode | \`${{ inputs.validate_only && 'validate-only' || 'once' }}\` |"
+            echo "| Time (UTC) | \`$(date -u +'%Y-%m-%d %H:%M:%S')\` |"
+            if [ -f trading_signals.db ]; then
+              COUNT=$(sqlite3 trading_signals.db "SELECT COUNT(*) FROM signals;" 2>/dev/null || echo "?")
+              echo "| Total signals | \`$COUNT\` |"
+            fi
+            if [ -f backtest_performance.png ]; then
+              echo "| Chart | ✅ Tersedia (artifact) |"
+            fi
+          } >> $GITHUB_STEP_SUMMARY
