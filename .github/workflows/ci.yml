@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-check:
+    name: Syntax & import check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install deps
+        run: |
+          pip install --upgrade pip
+          pip install "requests>=2.31.0" "pandas>=2.0.0" "numpy>=1.24.0" "matplotlib>=3.7.0"
+          pip install ruff pyyaml
+
+      - name: Compile check
+        run: python -m py_compile xauusd_v7.py
+
+      - name: Ruff lint (non-blocking)
+        run: ruff check --output-format=github xauusd_v7.py || true
+
+      - name: Smoke import
+        run: |
+          python -c "import ast, pathlib; ast.parse(pathlib.Path('xauusd_v7.py').read_text()); print('✅ AST OK')"
+
+      - name: Validate workflow YAML
+        run: |
+          python - <<'PY'
+import yaml, pathlib, sys
+files = list(pathlib.Path('.github/workflows').glob('*.yml'))
+for p in files:
+    try:
+        yaml.safe_load(p.read_text())
+        print(f"✅ {p}")
+    except Exception as e:
+        print(f"❌ {p}: {e}")
+        sys.exit(1)
+PY
+
+      - name: Verify required cache-invalidation constants
+        run: |
+          python - <<'PY'
+import re, pathlib, sys
+src = pathlib.Path('xauusd_v7.py').read_text()
+checks = {
+    'STRATEGY_LOGIC_VERSION': 'STRATEGY_LOGIC_VERSION' in src,
+    '--force-revalidate': '--force-revalidate' in src,
+    '--reset-strategy-cache': '--reset-strategy-cache' in src,
+    'delete_state_prefix': 'def delete_state_prefix' in src,
+}
+for name, ok in checks.items():
+    print(f"{'✅' if ok else '❌'} {name}")
+    if not ok:
+        sys.exit(1)
+PY
