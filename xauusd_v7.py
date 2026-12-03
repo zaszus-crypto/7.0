@@ -1,36 +1,11 @@
 #!/usr/bin/env python3
 """
-XAUUSD V7.0 — Triple-Edge Portfolio Bot (V5.2 CATCH-UP EDITION)
-================================================================
-Signal-only bot — dirancang untuk GitHub Actions (tanpa VPS).
-
-V5.2 vs V5.1:
-  [+] CATCH-UP ENGINE: setiap run memproses SEMUA bar tertutup sejak
-      watermark terakhir → tidak ada sinyal terlewat meski job delay 30+ menit.
-  [+] WATERMARK persistence di SQLite (last_bar_{sym}_{tf}) — self-healing.
-  [+] Per-bar news blackout (pakai bar_ts, bukan now) — akurat untuk historical.
-  [+] Anti rate-limit: jitter backoff Yahoo + throttle Telegram 1 msg/detik.
-  [+] Stale signal warning (>1 jam) pada pesan catch-up.
-  [+] MAX_CATCHUP_BARS cap (safety, default 500 bar).
-  [+] --once implies catch-up. --live-once untuk old single-bar behavior.
-  [+] --reset-watermark flag terpisah dari --reset-strategy-cache.
-  [+] All V5.1 forensik hardening tetap (validation gates, EUR basis 3%,
-      breakout buffer, RANGE TP cap, close-guard, broker warning, dll).
-
-Run:
-    python3 xauusd_v7.py                    # continuous single-bar (VPS)
-    python3 xauusd_v7.py --once             # single catch-up cycle (GH Actions)
-    python3 xauusd_v7.py --live-once        # single cycle, single-bar
-    python3 xauusd_v7.py --validate-only    # validate only, NO signals
-    python3 xauusd_v7.py --force-revalidate
-    python3 xauusd_v7.py --reset-strategy-cache
-    python3 xauusd_v7.py --reset-watermark
-
-Requirements: pip install requests pandas numpy matplotlib
+XAUUSD V7.0 — Triple-Edge Portfolio Bot (V5.2.1 CATCHUP-HARDENED)
+==================================================================
+Signal-only bot untuk GitHub Actions. Robust terhadap env var kosong.
 """
-
 from __future__ import annotations
-import html, json, logging, math, os, random, signal, sqlite3, sys, time, traceback
+import html, json, logging, math, os, random, signal, sqlite3, sys, time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
@@ -44,52 +19,100 @@ import numpy as np
 import pandas as pd
 import requests
 
+logging.basicConfig(level=logging.INFO,
+                     format="%(asctime)s | %(levelname)s | %(message)s",
+                     datefmt="%Y-%m-%d %H:%M:%S UTC")
+logging.Formatter.converter = time.gmtime
+logger = logging.getLogger("quant_signal_bot")
+
+
+def _env_str(key: str, default: str) -> str:
+    v = os.getenv(key)
+    if v is None: return default
+    v = v.strip()
+    return v if v else default
+
+
+def _env_float(key: str, default: float) -> float:
+    v = os.getenv(key)
+    if v is None: return float(default)
+    v = v.strip()
+    if not v: return float(default)
+    try:
+        f = float(v)
+        if not math.isfinite(f):
+            logger.warning("Env %s='%s' non-finite, using default %s", key, v, default)
+            return float(default)
+        return f
+    except (ValueError, TypeError):
+        logger.warning("Env %s='%s' invalid float, using default %s", key, v, default)
+        return float(default)
+
+
+def _env_int(key: str, default: int) -> int:
+    v = os.getenv(key)
+    if v is None: return int(default)
+    v = v.strip()
+    if not v: return int(default)
+    try: return int(v)
+    except (ValueError, TypeError):
+        try: return int(float(v))
+        except (ValueError, TypeError):
+            logger.warning("Env %s='%s' invalid int, using default %s", key, v, default)
+            return int(default)
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    v = os.getenv(key)
+    if v is None: return bool(default)
+    v = v.strip().lower()
+    if not v: return bool(default)
+    return v in ("1", "true", "yes", "on", "y", "t")
+
+
 EPS = 1e-10
-STRATEGY_LOGIC_VERSION = "v5.2.0-catchup-edition"
+STRATEGY_LOGIC_VERSION = "v5.2.1-catchup-hardened"
 
 GLOBAL_CONFIG: Dict[str, Any] = {
-    "db_path": os.getenv("DB_PATH", "trading_signals.db"),
-    "chart_path": os.getenv("CHART_PATH", "backtest_performance.png"),
-    "data_dir": os.getenv("DATA_DIR", "data"),
-    "account_type": os.getenv("ACCOUNT_TYPE", "CENT").strip().upper(),
-    "account_balance_usd": float(os.getenv("ACCOUNT_BALANCE_USD", "28.24")),
-    "risk_per_trade_pct": float(os.getenv("RISK_PER_TRADE_PCT", "1.5")),
-    "max_actual_risk_pct": float(os.getenv("MAX_ACTUAL_RISK_PCT", "3.0")),
-    "max_margin_usage_pct": float(os.getenv("MAX_MARGIN_USAGE_PCT", "40.0")),
-    "max_daily_signals_total": int(os.getenv("MAX_DAILY_SIGNALS_TOTAL", "6")),
-    "http_timeout_sec": float(os.getenv("HTTP_TIMEOUT_SEC", "15.0")),
-    "outage_alert_cooldown_min": int(os.getenv("OUTAGE_ALERT_COOLDOWN_MIN", "45")),
+    "db_path": _env_str("DB_PATH", "trading_signals.db"),
+    "chart_path": _env_str("CHART_PATH", "backtest_performance.png"),
+    "data_dir": _env_str("DATA_DIR", "data"),
+    "account_type": _env_str("ACCOUNT_TYPE", "CENT").upper(),
+    "account_balance_usd": _env_float("ACCOUNT_BALANCE_USD", 28.24),
+    "risk_per_trade_pct": _env_float("RISK_PER_TRADE_PCT", 1.5),
+    "max_actual_risk_pct": _env_float("MAX_ACTUAL_RISK_PCT", 3.0),
+    "max_margin_usage_pct": _env_float("MAX_MARGIN_USAGE_PCT", 40.0),
+    "max_daily_signals_total": _env_int("MAX_DAILY_SIGNALS_TOTAL", 6),
+    "http_timeout_sec": _env_float("HTTP_TIMEOUT_SEC", 15.0),
+    "outage_alert_cooldown_min": _env_int("OUTAGE_ALERT_COOLDOWN_MIN", 45),
     "is_split_ratio": 0.60,
-    # Validation gates (V5.1 forensik)
-    "min_is_trades": int(os.getenv("MIN_IS_TRADES", "10")),
-    "min_is_pf": float(os.getenv("MIN_IS_PF", "1.10")),
-    "min_is_e": float(os.getenv("MIN_IS_E", "0.05")),
-    "min_oos_trades": int(os.getenv("MIN_OOS_TRADES", "6")),
-    "min_oos_pf": float(os.getenv("MIN_OOS_PF", "1.15")),
-    "min_oos_e": float(os.getenv("MIN_OOS_E", "0.05")),
-    "min_fold_trades": int(os.getenv("MIN_FOLD_TRADES", "3")),
-    "min_fold_e": float(os.getenv("MIN_FOLD_E", "0.00")),
-    "max_fold_neg_r": float(os.getenv("MAX_FOLD_NEG_R", "-0.30")),
-    "n_walk_forward_folds": int(os.getenv("N_WF_FOLDS", "3")),
-    "validation_ttl_hours": int(os.getenv("VALIDATION_TTL_HOURS", "12")),
-    "raw_ohlcv_ttl_hours": int(os.getenv("RAW_OHLCV_TTL_HOURS", "12")),
-    "eurusd_ttl_hours": int(os.getenv("EURUSD_CACHE_TTL_HOURS", "4")),
-    "enforce_oos_gate": os.getenv("ENFORCE_OOS_GATE", "true").lower() == "true",
-    "enable_news_blackout": os.getenv("ENABLE_NEWS_BLACKOUT", "true").lower() == "true",
-    "force_revalidate": os.getenv("FORCE_REVALIDATE", "false").lower() == "true",
+    "min_is_trades": _env_int("MIN_IS_TRADES", 10),
+    "min_is_pf": _env_float("MIN_IS_PF", 1.10),
+    "min_is_e": _env_float("MIN_IS_E", 0.05),
+    "min_oos_trades": _env_int("MIN_OOS_TRADES", 6),
+    "min_oos_pf": _env_float("MIN_OOS_PF", 1.15),
+    "min_oos_e": _env_float("MIN_OOS_E", 0.05),
+    "min_fold_trades": _env_int("MIN_FOLD_TRADES", 3),
+    "min_fold_e": _env_float("MIN_FOLD_E", 0.00),
+    "max_fold_neg_r": _env_float("MAX_FOLD_NEG_R", -0.30),
+    "n_walk_forward_folds": _env_int("N_WF_FOLDS", 3),
+    "validation_ttl_hours": _env_int("VALIDATION_TTL_HOURS", 12),
+    "raw_ohlcv_ttl_hours": _env_int("RAW_OHLCV_TTL_HOURS", 12),
+    "eurusd_ttl_hours": _env_int("EURUSD_CACHE_TTL_HOURS", 4),
+    "enforce_oos_gate": _env_bool("ENFORCE_OOS_GATE", True),
+    "enable_news_blackout": _env_bool("ENABLE_NEWS_BLACKOUT", True),
+    "force_revalidate": _env_bool("FORCE_REVALIDATE", False),
     "news_before_min": 30, "news_after_min": 45,
     "max_bt_bars": 4000,
-    "emit_signals": os.getenv("EMIT_SIGNALS", "true").lower() == "true",
-    # Safety
-    "max_sl_pct_of_price": float(os.getenv("MAX_SL_PCT", "1.5")),
-    "min_tp1_rr": float(os.getenv("MIN_TP1_RR", "0.5")),
-    "close_guard_min": int(os.getenv("CLOSE_GUARD_MIN", "60")),
-    "eur_basis_tol_pct": float(os.getenv("EUR_BASIS_TOL_PCT", "0.03")),
-    # Catch-up (V5.2)
-    "max_catchup_bars": int(os.getenv("MAX_CATCHUP_BARS", "500")),
-    "max_catchup_hours": int(os.getenv("MAX_CATCHUP_HOURS", "24")),
-    "stale_signal_warn_min": int(os.getenv("STALE_SIGNAL_WARN_MIN", "60")),
-    "telegram_throttle_sec": float(os.getenv("TELEGRAM_THROTTLE_SEC", "1.0")),
+    "emit_signals": _env_bool("EMIT_SIGNALS", True),
+    "max_sl_pct_of_price": _env_float("MAX_SL_PCT", 1.5),
+    "min_tp1_rr": _env_float("MIN_TP1_RR", 0.5),
+    "close_guard_min": _env_int("CLOSE_GUARD_MIN", 60),
+    "eur_basis_tol_pct": _env_float("EUR_BASIS_TOL_PCT", 0.03),
+    "max_catchup_bars": _env_int("MAX_CATCHUP_BARS", 500),
+    "max_catchup_hours": _env_int("MAX_CATCHUP_HOURS", 24),
+    "stale_signal_warn_min": _env_int("STALE_SIGNAL_WARN_MIN", 60),
+    "telegram_throttle_sec": _env_float("TELEGRAM_THROTTLE_SEC", 1.0),
 }
 
 _IS_CENT = GLOBAL_CONFIG["account_type"] == "CENT"
@@ -99,12 +122,12 @@ SYMBOLS_CONFIG: Dict[str, Dict[str, Any]] = {
     "XAUUSD": {
         "market_type": "METALS_5D", "currencies": ("USD",),
         "digits": 2, "tick_size": 0.01,
-        "tick_value_usd": float(os.getenv("TICK_VAL_XAUUSD", str(1.0 * _CENT_SCALE))),
-        "contract_size_usd_units": float(os.getenv("CONTRACT_UNITS_XAUUSD", str(100.0 * _CENT_SCALE))),
-        "leverage": float(os.getenv("LEV_METALS", "200.0")),
+        "tick_value_usd": _env_float("TICK_VAL_XAUUSD", 1.0 * _CENT_SCALE),
+        "contract_size_usd_units": _env_float("CONTRACT_UNITS_XAUUSD", 100.0 * _CENT_SCALE),
+        "leverage": _env_float("LEV_METALS", 200.0),
         "lot_min": 0.01, "lot_step": 0.01, "lot_max": 50.00,
-        "spread_points": int(os.getenv("SPREAD_PTS_XAUUSD", "42")),
-        "slippage_points": int(os.getenv("SLIPPAGE_PTS_XAUUSD", "15")),
+        "spread_points": _env_int("SPREAD_PTS_XAUUSD", 42),
+        "slippage_points": _env_int("SLIPPAGE_PTS_XAUUSD", 15),
         "min_stop_ticks": 250, "max_spread_to_sl_ratio": 0.18,
         "max_single_bar_jump_pct": 0.05,
         "yahoo_symbol": "GC=F", "swissquote_pair": ("XAU", "USD"),
@@ -165,12 +188,6 @@ TIMEFRAME_SECONDS = {"M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
 MIN_BARS_REQUIRED = {"M5": 400, "M15": 320, "H1": 220, "H4": 120}
 MAX_STALE_MULTIPLIER = 4.0
 MAX_WEEKEND_STALE_SEC = 64.0 * 3600.0
-
-logging.basicConfig(level=logging.INFO,
-                     format="%(asctime)s | %(levelname)s | %(message)s",
-                     datefmt="%Y-%m-%d %H:%M:%S UTC")
-logging.Formatter.converter = time.gmtime
-logger = logging.getLogger("quant_signal_bot")
 
 
 @dataclass
@@ -431,29 +448,22 @@ class SignalDatabase:
         self.conn.close()
 
 
-# =====================================================================
-# CATCH-UP STATE (V5.2)
-# =====================================================================
+# ---------------- Catch-up state ----------------
 def get_last_processed_bar(db: SignalDatabase, sym: str, tf: str) -> Optional[int]:
-    """Return ns epoch of last processed bar, or None if never processed."""
     raw = db.get_state(f"last_bar_{sym}_{tf}")
     if not raw: return None
-    try:
-        return int(raw)
-    except (ValueError, TypeError):
-        return None
+    try: return int(raw)
+    except (ValueError, TypeError): return None
 
 
 def set_last_processed_bar(db: SignalDatabase, sym: str, tf: str, ts_ns: int) -> None:
-    try:
-        db.set_state(f"last_bar_{sym}_{tf}", str(int(ts_ns)))
+    try: db.set_state(f"last_bar_{sym}_{tf}", str(int(ts_ns)))
     except sqlite3.Error as exc:
         logger.warning("Watermark save failed %s/%s: %s", sym, tf, exc)
 
 
 def advance_watermark(db: SignalDatabase, sym: str, tf: str, idx: int,
                        p_df: pd.DataFrame) -> None:
-    """Advance watermark to timestamp of bar at `idx`."""
     try:
         ts_ns = int(p_df["timestamp"].iloc[idx].value)
         set_last_processed_bar(db, sym, tf, ts_ns)
@@ -463,23 +473,13 @@ def advance_watermark(db: SignalDatabase, sym: str, tf: str, idx: int,
 
 def get_catchup_bar_indices(db: SignalDatabase, sym: str, tf: str,
                               p_df: pd.DataFrame) -> List[int]:
-    """
-    Return indices of bars to process in catch-up mode.
-    - Start: first bar after watermark (or last max_catchup_hours if first run)
-    - End: last closed bar (inclusive)
-    - Capped at max_catchup_bars
-    """
     if p_df is None or len(p_df) < 60: return []
-    try:
-        closed_idx = get_closed_idx(p_df, tf)
-    except Exception:
-        return []
+    try: closed_idx = get_closed_idx(p_df, tf)
+    except Exception: return []
     closed_end_exclusive = closed_idx + 1
     if closed_end_exclusive <= 60: return []
-
     ts_arr = p_df["timestamp"].astype("int64").to_numpy()
     last_ns = get_last_processed_bar(db, sym, tf)
-
     if last_ns is None:
         cutoff_ns = int((utc_now() - timedelta(hours=int(GLOBAL_CONFIG["max_catchup_hours"]))).timestamp() * 1e9)
         start_idx = int(np.searchsorted(ts_arr, cutoff_ns, side="left"))
@@ -487,10 +487,8 @@ def get_catchup_bar_indices(db: SignalDatabase, sym: str, tf: str,
     else:
         start_idx = int(np.searchsorted(ts_arr, last_ns, side="right"))
         start_idx = max(start_idx, 60)
-
     if start_idx >= closed_end_exclusive: return []
     indices = list(range(start_idx, closed_end_exclusive))
-
     cap = int(GLOBAL_CONFIG["max_catchup_bars"])
     if len(indices) > cap:
         logger.warning("CATCHUP %s/%s: %d bars capped to %d", sym, tf, len(indices), cap)
@@ -498,12 +496,10 @@ def get_catchup_bar_indices(db: SignalDatabase, sym: str, tf: str,
     return indices
 
 
-# =====================================================================
-# HTTP helpers (V5.2 jitter)
-# =====================================================================
+# ---------------- HTTP ----------------
 def _http_json(url: str, params: Optional[Dict] = None, timeout: float = 15.0) -> Optional[Any]:
     backoff = 1.0
-    for attempt in range(3):
+    for _ in range(3):
         try:
             r = requests.get(url, params=params, timeout=timeout,
                               headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -512,14 +508,11 @@ def _http_json(url: str, params: Optional[Dict] = None, timeout: float = 15.0) -
             if r.status_code == 200: return r.json()
             if r.status_code in (429, 500, 502, 503, 504):
                 jitter = random.uniform(0.0, 1.0)
-                time.sleep(backoff + jitter)
-                backoff *= 2.0
-                continue
+                time.sleep(backoff + jitter); backoff *= 2.0; continue
             return None
         except (requests.RequestException, ValueError):
             jitter = random.uniform(0.0, 1.0)
-            time.sleep(backoff + jitter)
-            backoff *= 2.0
+            time.sleep(backoff + jitter); backoff *= 2.0
     return None
 
 
@@ -550,13 +543,8 @@ def fetch_news(db: SignalDatabase, auditor: ForensicAuditor) -> List[Dict]:
     return json.loads(cj) if cj else []
 
 
-def check_news(currencies: Tuple[str, ...], events: List[Dict]) -> Tuple[bool, str]:
-    return check_news_at(utc_now(), currencies, events)
-
-
 def check_news_at(ref_dt: datetime, currencies: Tuple[str, ...],
                    events: List[Dict]) -> Tuple[bool, str]:
-    """V5.2: check news window at a specific time (bar_ts for catch-up)."""
     if not events: return False, "OK"
     bef = GLOBAL_CONFIG["news_before_min"] * 60.0
     aft = GLOBAL_CONFIG["news_after_min"] * 60.0
@@ -820,17 +808,14 @@ def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
 
 
 def classify_regime(row: pd.Series) -> str:
-    adx = float(row["adx14"])
-    er = float(row["er20"])
+    adx = float(row["adx14"]); er = float(row["er20"])
     atr_rank = float(row["atr_rank"])
     bb_width_rank = float(row.get("bb_width_rank", 0.5))
     range_7_rank = float(row.get("range_7_rank", 0.5))
     if (atr_rank <= 0.45 and bb_width_rank <= 0.45 and range_7_rank <= 0.45):
         return "COMPRESSION"
-    if adx >= 20.0 and er >= 0.25:
-        return "TREND"
-    if adx <= 22.0 and er <= 0.30 and bb_width_rank <= 0.75:
-        return "RANGE"
+    if adx >= 20.0 and er >= 0.25: return "TREND"
+    if adx <= 22.0 and er <= 0.30 and bb_width_rank <= 0.75: return "RANGE"
     return "NONE"
 
 
@@ -872,49 +857,30 @@ def get_closed_idx(df: pd.DataFrame, tf: str) -> int:
     return len(df) - 2 if (utc_now() - last).total_seconds() < TIMEFRAME_SECONDS[tf] - 5 else len(df) - 1
 
 
-def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame],
-                  eur_df: Optional[pd.DataFrame], idx: int, sym_cfg: Dict,
-                  mode_cfg: Dict, params: Dict[str, Any]) -> Dict[str, Any]:
-    row = p_df.iloc[idx]
-    bar_ts = row["timestamp"]
+# ---------------- Strategies ----------------
+def _sig_a_trend(p_df, c_df, m_df, eur_df, idx, sym_cfg, mode_cfg, params):
+    row = p_df.iloc[idx]; bar_ts = row["timestamp"]
     if not in_killzone(bar_ts.to_pydatetime(), mode_cfg["killzone"]):
         return {"decision": "NO_SIGNAL", "reason": "KILLZONE"}
     regime = classify_regime(row)
-    if regime != "TREND":
-        return {"decision": "NO_SIGNAL", "reason": f"REGIME_{regime}"}
-
-    adx = float(row["adx14"])
-    er = float(row["er20"])
+    if regime != "TREND": return {"decision": "NO_SIGNAL", "reason": f"REGIME_{regime}"}
+    adx = float(row["adx14"]); er = float(row["er20"])
     ema50_slope = float(row["ema50_slope_5"])
-    close = float(row["close"])
-    ema50 = float(row["ema50"])
-    ema20 = float(row["ema20"])
-    atr = float(row["atr14"])
-    o = float(row["open"])
-
-    if ema50_slope > 0.15 and close > ema50:
-        direction = "BUY"
-    elif ema50_slope < -0.15 and close < ema50:
-        direction = "SELL"
-    else:
-        return {"decision": "NO_SIGNAL", "reason": "NO_SLOPE"}
-
+    close = float(row["close"]); ema50 = float(row["ema50"]); ema20 = float(row["ema20"])
+    atr = float(row["atr14"]); o = float(row["open"])
+    if ema50_slope > 0.15 and close > ema50: direction = "BUY"
+    elif ema50_slope < -0.15 and close < ema50: direction = "SELL"
+    else: return {"decision": "NO_SIGNAL", "reason": "NO_SLOPE"}
     pb_dist = (close - ema20) / atr
     if direction == "BUY":
-        if not (-3.5 <= pb_dist <= 1.5):
-            return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
+        if not (-3.5 <= pb_dist <= 1.5): return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
     else:
-        if not (-1.5 <= pb_dist <= 3.5):
-            return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
-
+        if not (-1.5 <= pb_dist <= 3.5): return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
     body = abs(close - o) / max(float(row["high"]) - float(row["low"]), EPS)
     if direction == "BUY":
-        if not (close > o and body >= 0.05):
-            return {"decision": "NO_SIGNAL", "reason": "NO_MOM"}
+        if not (close > o and body >= 0.05): return {"decision": "NO_SIGNAL", "reason": "NO_MOM"}
     else:
-        if not (close < o and body >= 0.05):
-            return {"decision": "NO_SIGNAL", "reason": "NO_MOM"}
-
+        if not (close < o and body >= 0.05): return {"decision": "NO_SIGNAL", "reason": "NO_MOM"}
     p_tf = mode_cfg["primary_tf"]
     ctx_bias = _htf_bias(c_df, bar_ts, p_tf, mode_cfg["context_tf"])
     if (direction == "BUY" and ctx_bias == "BEAR") or (direction == "SELL" and ctx_bias == "BULL"):
@@ -923,32 +889,26 @@ def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
         mac_bias = _htf_bias(m_df, bar_ts, p_tf, mode_cfg["macro_tf"])
         if (direction == "BUY" and mac_bias == "BEAR") or (direction == "SELL" and mac_bias == "BULL"):
             return {"decision": "NO_SIGNAL", "reason": f"MAC({mac_bias})"}
-
     eur_bias = _eur_bias(eur_df, bar_ts)
     if (direction == "BUY" and eur_bias == "BEAR") or (direction == "SELL" and eur_bias == "BULL"):
         return {"decision": "NO_SIGNAL", "reason": f"EUR({eur_bias})"}
-
     sl_mult = float(params["sl_mult"]); tp1_rr = float(params["tp1_rr"])
     tp_mult = mode_cfg["tp_multipliers"]
     tick = float(sym_cfg["tick_size"]); digits = int(sym_cfg["digits"])
     spread = float(sym_cfg["spread_points"]) * tick
     slip = float(sym_cfg["slippage_points"]) * tick
     min_stop = max(float(sym_cfg["min_stop_ticks"]) * tick, spread * 2.5)
-
     entry = round_to_tick(close, tick, digits)
     if direction == "BUY":
         low_3 = float(row["low_3"])
         sl_struct = low_3 - 0.2 * atr
         sl_atr = entry - sl_mult * atr
-        sl = max(sl_struct, sl_atr)
-        sl = max(sl, entry - mode_cfg["max_sl_atr_mult"] * atr)
+        sl = max(sl_struct, sl_atr); sl = max(sl, entry - mode_cfg["max_sl_atr_mult"] * atr)
     else:
         high_3 = float(row["high_3"])
         sl_struct = high_3 + 0.2 * atr
         sl_atr = entry + sl_mult * atr
-        sl = min(sl_struct, sl_atr)
-        sl = min(sl, entry + mode_cfg["max_sl_atr_mult"] * atr)
-
+        sl = min(sl_struct, sl_atr); sl = min(sl, entry + mode_cfg["max_sl_atr_mult"] * atr)
     risk = abs(entry - sl)
     if risk < min_stop: return {"decision": "NO_SIGNAL", "reason": "SL_TIGHT"}
     if spread / risk > float(sym_cfg["max_spread_to_sl_ratio"]):
@@ -963,18 +923,15 @@ def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
         tp1 = round_to_tick(entry - risk * tp_rrs[0], tick, digits)
         tp2 = round_to_tick(entry - risk * tp_rrs[1], tick, digits)
         tp3 = round_to_tick(entry - risk * tp_rrs[2], tick, digits)
-
     ok, r = validate_price_order(direction, entry, sl, tp1, tp2, tp3, min_stop,
                                   min_tp1_rr=float(GLOBAL_CONFIG["min_tp1_rr"]))
     if not ok: return {"decision": "NO_SIGNAL", "reason": f"ORDER({r})"}
-
     zone = max(min(atr * mode_cfg["entry_zone_atr_mult"],
                     entry * mode_cfg["entry_zone_max_pct"]), tick * 10.0)
     lot, risk_usd, risk_pct, margin, ok_risk, rr = calculate_lot_and_risk(
         entry, sl, sym_cfg, GLOBAL_CONFIG["account_balance_usd"],
         GLOBAL_CONFIG["risk_per_trade_pct"])
     if not ok_risk: return {"decision": "NO_SIGNAL", "reason": rr}
-
     return {"decision": direction, "direction": direction, "strategy": "TREND",
             "entry": entry, "entry_min": round_to_tick(entry - zone, tick, digits),
             "entry_max": round_to_tick(entry + zone, tick, digits),
@@ -988,43 +945,26 @@ def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
             "bar_ts_utc": bar_ts.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
-def _sig_b_range(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame],
-                  eur_df: Optional[pd.DataFrame], idx: int, sym_cfg: Dict,
-                  mode_cfg: Dict, params: Dict[str, Any]) -> Dict[str, Any]:
-    row = p_df.iloc[idx]
-    bar_ts = row["timestamp"]
+def _sig_b_range(p_df, c_df, m_df, eur_df, idx, sym_cfg, mode_cfg, params):
+    row = p_df.iloc[idx]; bar_ts = row["timestamp"]
     if not in_killzone(bar_ts.to_pydatetime(), mode_cfg["killzone"]):
         return {"decision": "NO_SIGNAL", "reason": "KILLZONE"}
     regime = classify_regime(row)
-    if regime != "RANGE":
-        return {"decision": "NO_SIGNAL", "reason": f"REGIME_{regime}"}
-
-    adx = float(row["adx14"])
-    er = float(row["er20"])
-    close = float(row["close"])
-    atr = float(row["atr14"])
+    if regime != "RANGE": return {"decision": "NO_SIGNAL", "reason": f"REGIME_{regime}"}
+    adx = float(row["adx14"]); er = float(row["er20"])
+    close = float(row["close"]); atr = float(row["atr14"])
     bb_std = float(params["bb_std"])
     sma20 = float(row["bb_mid"])
     std = max((float(row["bb_upper_2"]) - sma20) / 2.0, EPS)
-    upper = sma20 + bb_std * std
-    lower = sma20 - bb_std * std
+    upper = sma20 + bb_std * std; lower = sma20 - bb_std * std
     z = float(row["zscore20"])
-
     p_tf = mode_cfg["primary_tf"]
     ctx_bias = _htf_bias(c_df, bar_ts, p_tf, mode_cfg["context_tf"])
-
-    if close <= lower + 0.3 * atr and z <= -1.5:
-        direction = "BUY"
-    elif close >= upper - 0.3 * atr and z >= 1.5:
-        direction = "SELL"
-    else:
-        return {"decision": "NO_SIGNAL", "reason": f"NO_EXTREME(z={z:+.2f})"}
-
-    if direction == "BUY" and ctx_bias == "BEAR":
-        return {"decision": "NO_SIGNAL", "reason": "CTX_BEAR"}
-    if direction == "SELL" and ctx_bias == "BULL":
-        return {"decision": "NO_SIGNAL", "reason": "CTX_BULL"}
-
+    if close <= lower + 0.3 * atr and z <= -1.5: direction = "BUY"
+    elif close >= upper - 0.3 * atr and z >= 1.5: direction = "SELL"
+    else: return {"decision": "NO_SIGNAL", "reason": f"NO_EXTREME(z={z:+.2f})"}
+    if direction == "BUY" and ctx_bias == "BEAR": return {"decision": "NO_SIGNAL", "reason": "CTX_BEAR"}
+    if direction == "SELL" and ctx_bias == "BULL": return {"decision": "NO_SIGNAL", "reason": "CTX_BULL"}
     o = float(row["open"]); lo = float(row["low"]); hi = float(row["high"])
     if direction == "BUY":
         if not (close > o or (min(o, close) - lo) / max(hi - lo, EPS) >= 0.4):
@@ -1032,19 +972,15 @@ def _sig_b_range(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
     else:
         if not (close < o or (hi - max(o, close)) / max(hi - lo, EPS) >= 0.4):
             return {"decision": "NO_SIGNAL", "reason": "NO_REJECT"}
-
     tick = float(sym_cfg["tick_size"]); digits = int(sym_cfg["digits"])
     spread = float(sym_cfg["spread_points"]) * tick
     slip = float(sym_cfg["slippage_points"]) * tick
     min_stop = max(float(sym_cfg["min_stop_ticks"]) * tick, spread * 2.5)
-
     entry = round_to_tick(close, tick, digits)
     tp1_rr = float(params["tp1_rr"]) * 1.5
-
     if direction == "BUY":
         sl = min(lower - 0.3 * atr, float(row["low_3"]) - 0.2 * atr)
-        target = sma20
-        risk_dist = entry - sl
+        target = sma20; risk_dist = entry - sl
         if risk_dist <= 0: return {"decision": "NO_SIGNAL", "reason": "BAD_SL"}
         max_reward = min(max(target - entry, risk_dist * tp1_rr), 3.0 * atr)
         tp_reward = max(max_reward, risk_dist * float(GLOBAL_CONFIG["min_tp1_rr"]))
@@ -1053,15 +989,13 @@ def _sig_b_range(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
         tp3 = round_to_tick(entry + tp_reward * 2.2, tick, digits)
     else:
         sl = max(upper + 0.3 * atr, float(row["high_3"]) + 0.2 * atr)
-        target = sma20
-        risk_dist = sl - entry
+        target = sma20; risk_dist = sl - entry
         if risk_dist <= 0: return {"decision": "NO_SIGNAL", "reason": "BAD_SL"}
         max_reward = min(max(entry - target, risk_dist * tp1_rr), 3.0 * atr)
         tp_reward = max(max_reward, risk_dist * float(GLOBAL_CONFIG["min_tp1_rr"]))
         tp1 = round_to_tick(entry - tp_reward, tick, digits)
         tp2 = round_to_tick(entry - tp_reward * 1.6, tick, digits)
         tp3 = round_to_tick(entry - tp_reward * 2.2, tick, digits)
-
     if abs(entry - sl) < min_stop: return {"decision": "NO_SIGNAL", "reason": "SL_TIGHT"}
     if spread / max(abs(entry - sl), EPS) > float(sym_cfg["max_spread_to_sl_ratio"]):
         return {"decision": "NO_SIGNAL", "reason": "SPREAD"}
@@ -1069,14 +1003,12 @@ def _sig_b_range(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
     ok, r = validate_price_order(direction, entry, sl, tp1, tp2, tp3, min_stop,
                                   min_tp1_rr=float(GLOBAL_CONFIG["min_tp1_rr"]))
     if not ok: return {"decision": "NO_SIGNAL", "reason": f"ORDER({r})"}
-
     zone = max(min(atr * mode_cfg["entry_zone_atr_mult"],
                     entry * mode_cfg["entry_zone_max_pct"]), tick * 10.0)
     lot, risk_usd, risk_pct, margin, ok_risk, rr = calculate_lot_and_risk(
         entry, sl, sym_cfg, GLOBAL_CONFIG["account_balance_usd"],
         GLOBAL_CONFIG["risk_per_trade_pct"])
     if not ok_risk: return {"decision": "NO_SIGNAL", "reason": rr}
-
     eur_bias = _eur_bias(eur_df, bar_ts)
     return {"decision": direction, "direction": direction, "strategy": "RANGE",
             "entry": entry, "entry_min": round_to_tick(entry - zone, tick, digits),
@@ -1091,65 +1023,46 @@ def _sig_b_range(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
             "bar_ts_utc": bar_ts.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
-def _sig_c_breakout(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame],
-                     eur_df: Optional[pd.DataFrame], idx: int, sym_cfg: Dict,
-                     mode_cfg: Dict, params: Dict[str, Any]) -> Dict[str, Any]:
-    row = p_df.iloc[idx]
-    bar_ts = row["timestamp"]
+def _sig_c_breakout(p_df, c_df, m_df, eur_df, idx, sym_cfg, mode_cfg, params):
+    row = p_df.iloc[idx]; bar_ts = row["timestamp"]
     if not in_killzone(bar_ts.to_pydatetime(), mode_cfg["killzone"]):
         return {"decision": "NO_SIGNAL", "reason": "KILLZONE"}
     regime = classify_regime(row)
-    if regime != "COMPRESSION":
-        return {"decision": "NO_SIGNAL", "reason": f"REGIME_{regime}"}
-
-    close = float(row["close"])
-    atr = float(row["atr14"])
-    high_prior = float(row["high_20_prior"])
-    low_prior = float(row["low_20_prior"])
+    if regime != "COMPRESSION": return {"decision": "NO_SIGNAL", "reason": f"REGIME_{regime}"}
+    close = float(row["close"]); atr = float(row["atr14"])
+    high_prior = float(row["high_20_prior"]); low_prior = float(row["low_20_prior"])
     vol_z = float(row["vol_z"])
     buf = float(params["breakout_buffer"]) * atr
     tp1_rr = float(params["tp1_rr"])
-
-    if close > high_prior + buf and vol_z >= 0.0:
-        direction = "BUY"
-    elif close < low_prior - buf and vol_z >= 0.0:
-        direction = "SELL"
-    else:
-        return {"decision": "NO_SIGNAL", "reason": f"NO_BREAKOUT(vol_z={vol_z:+.2f})"}
-
+    if close > high_prior + buf and vol_z >= 0.0: direction = "BUY"
+    elif close < low_prior - buf and vol_z >= 0.0: direction = "SELL"
+    else: return {"decision": "NO_SIGNAL", "reason": f"NO_BREAKOUT(vol_z={vol_z:+.2f})"}
     p_tf = mode_cfg["primary_tf"]
     ctx_bias = _htf_bias(c_df, bar_ts, p_tf, mode_cfg["context_tf"])
-    if direction == "BUY" and ctx_bias == "BEAR":
-        return {"decision": "NO_SIGNAL", "reason": "CTX_BEAR"}
-    if direction == "SELL" and ctx_bias == "BULL":
-        return {"decision": "NO_SIGNAL", "reason": "CTX_BULL"}
+    if direction == "BUY" and ctx_bias == "BEAR": return {"decision": "NO_SIGNAL", "reason": "CTX_BEAR"}
+    if direction == "SELL" and ctx_bias == "BULL": return {"decision": "NO_SIGNAL", "reason": "CTX_BULL"}
     eur_bias = _eur_bias(eur_df, bar_ts)
     if (direction == "BUY" and eur_bias == "BEAR") or (direction == "SELL" and eur_bias == "BULL"):
         return {"decision": "NO_SIGNAL", "reason": f"EUR({eur_bias})"}
-
     tick = float(sym_cfg["tick_size"]); digits = int(sym_cfg["digits"])
     spread = float(sym_cfg["spread_points"]) * tick
     slip = float(sym_cfg["slippage_points"]) * tick
     min_stop = max(float(sym_cfg["min_stop_ticks"]) * tick, spread * 2.5)
-
     entry = round_to_tick(close, tick, digits)
     if direction == "BUY":
         sl = low_prior - 0.3 * atr
-        risk_dist = entry - sl
-        range_h = high_prior - low_prior
+        risk_dist = entry - sl; range_h = high_prior - low_prior
         tp_reward = max(range_h * tp1_rr, risk_dist * 1.5)
         tp1 = round_to_tick(entry + tp_reward, tick, digits)
         tp2 = round_to_tick(entry + tp_reward * 1.6, tick, digits)
         tp3 = round_to_tick(entry + tp_reward * 2.2, tick, digits)
     else:
         sl = high_prior + 0.3 * atr
-        risk_dist = sl - entry
-        range_h = high_prior - low_prior
+        risk_dist = sl - entry; range_h = high_prior - low_prior
         tp_reward = max(range_h * tp1_rr, risk_dist * 1.5)
         tp1 = round_to_tick(entry - tp_reward, tick, digits)
         tp2 = round_to_tick(entry - tp_reward * 1.6, tick, digits)
         tp3 = round_to_tick(entry - tp_reward * 2.2, tick, digits)
-
     if abs(entry - sl) < min_stop: return {"decision": "NO_SIGNAL", "reason": "SL_TIGHT"}
     if spread / max(abs(entry - sl), EPS) > float(sym_cfg["max_spread_to_sl_ratio"]):
         return {"decision": "NO_SIGNAL", "reason": "SPREAD"}
@@ -1157,14 +1070,12 @@ def _sig_c_breakout(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.Da
     ok, r = validate_price_order(direction, entry, sl, tp1, tp2, tp3, min_stop,
                                   min_tp1_rr=float(GLOBAL_CONFIG["min_tp1_rr"]))
     if not ok: return {"decision": "NO_SIGNAL", "reason": f"ORDER({r})"}
-
     zone = max(min(atr * mode_cfg["entry_zone_atr_mult"],
                     entry * mode_cfg["entry_zone_max_pct"]), tick * 10.0)
     lot, risk_usd, risk_pct, margin, ok_risk, rr = calculate_lot_and_risk(
         entry, sl, sym_cfg, GLOBAL_CONFIG["account_balance_usd"],
         GLOBAL_CONFIG["risk_per_trade_pct"])
     if not ok_risk: return {"decision": "NO_SIGNAL", "reason": rr}
-
     return {"decision": direction, "direction": direction, "strategy": "BREAKOUT",
             "entry": entry, "entry_min": round_to_tick(entry - zone, tick, digits),
             "entry_max": round_to_tick(entry + zone, tick, digits),
@@ -1177,10 +1088,7 @@ def _sig_c_breakout(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.Da
             "bar_ts_utc": bar_ts.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
-def evaluate_strategy(strategy: str, p_df: pd.DataFrame, c_df: pd.DataFrame,
-                       m_df: Optional[pd.DataFrame], eur_df: Optional[pd.DataFrame],
-                       idx: int, sym_cfg: Dict, mode_cfg: Dict,
-                       params: Dict[str, Any]) -> Dict[str, Any]:
+def evaluate_strategy(strategy, p_df, c_df, m_df, eur_df, idx, sym_cfg, mode_cfg, params):
     if strategy == "TREND":
         return _sig_a_trend(p_df, c_df, m_df, eur_df, idx, sym_cfg, mode_cfg, params)
     if strategy == "RANGE":
@@ -1190,24 +1098,18 @@ def evaluate_strategy(strategy: str, p_df: pd.DataFrame, c_df: pd.DataFrame,
     return {"decision": "NO_SIGNAL", "reason": "UNKNOWN_STRATEGY"}
 
 
-def evaluate_portfolio(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame],
-                        eur_df: Optional[pd.DataFrame], idx: int, sym_cfg: Dict,
-                        mode_cfg: Dict,
-                        strategy_params: Dict[str, Dict[str, Any]],
-                        healthy_strategies: List[str]) -> Dict[str, Any]:
+def evaluate_portfolio(p_df, c_df, m_df, eur_df, idx, sym_cfg, mode_cfg,
+                        strategy_params, healthy_strategies):
     if not healthy_strategies:
         return {"decision": "NO_SIGNAL", "reason": "NO_HEALTHY_STRATEGY"}
     signals = []
     for strat in healthy_strategies:
         params = strategy_params.get(strat, {})
         sig = evaluate_strategy(strat, p_df, c_df, m_df, eur_df, idx, sym_cfg, mode_cfg, params)
-        if sig["decision"] in ("BUY", "SELL"):
-            signals.append(sig)
-    if not signals:
-        return {"decision": "NO_SIGNAL", "reason": "NO_STRATEGY_SIGNAL"}
+        if sig["decision"] in ("BUY", "SELL"): signals.append(sig)
+    if not signals: return {"decision": "NO_SIGNAL", "reason": "NO_STRATEGY_SIGNAL"}
     directions = set(s["direction"] for s in signals)
-    if len(directions) > 1:
-        return {"decision": "NO_SIGNAL", "reason": "CONFLICT"}
+    if len(directions) > 1: return {"decision": "NO_SIGNAL", "reason": "CONFLICT"}
     priority = {"TREND": 3, "BREAKOUT": 2, "RANGE": 1}
     signals.sort(key=lambda s: priority.get(s["strategy"], 0), reverse=True)
     best = signals[0]
@@ -1215,24 +1117,19 @@ def evaluate_portfolio(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd
     return best
 
 
-def simulate(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame],
-              eur_df: Optional[pd.DataFrame], start: int, end: int,
-              sym_cfg: Dict, mode_cfg: Dict, strategy: str, params: Dict[str, Any],
-              rejections: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+def simulate(p_df, c_df, m_df, eur_df, start, end, sym_cfg, mode_cfg, strategy, params,
+              rejections=None):
     tick = float(sym_cfg["tick_size"])
     spread = float(sym_cfg["spread_points"]) * tick
     slip = float(sym_cfg["slippage_points"]) * tick
     cost_half = (spread * 0.5) + slip
-
     equity, eq_curve, trade_rs = 1.0, [1.0], []
     peak, max_dd = 1.0, 0.0
     i = max(start, 60)
     cooldown_bars = int(mode_cfg["cooldown_bars"])
     max_hold = int(mode_cfg["max_hold_bars"])
-
     while i < end - 2:
-        row = p_df.iloc[i]
-        bar_ts = row["timestamp"]
+        row = p_df.iloc[i]; bar_ts = row["timestamp"]
         if not in_killzone(bar_ts.to_pydatetime(), mode_cfg["killzone"]):
             i += 1; continue
         sig = evaluate_strategy(strategy, p_df, c_df, m_df, eur_df, i, sym_cfg, mode_cfg, params)
@@ -1248,8 +1145,7 @@ def simulate(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame
                 rejections["FILL_MISS"] = rejections.get("FILL_MISS", 0) + 1
             i += 1; continue
         fill = next_open + cost_half if direction == "BUY" else next_open - cost_half
-        sl = float(sig["sl"])
-        tp1, tp2, tp3 = float(sig["tp1"]), float(sig["tp2"]), float(sig["tp3"])
+        sl = float(sig["sl"]); tp1, tp2, tp3 = float(sig["tp1"]), float(sig["tp2"]), float(sig["tp3"])
         risk = abs(fill - sl)
         if risk <= EPS: i += 1; continue
         max_sl_dist = fill * float(GLOBAL_CONFIG["max_sl_pct_of_price"]) / 100.0
@@ -1257,30 +1153,23 @@ def simulate(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame
             if rejections is not None:
                 rejections["SL_TOO_FAR_AT_FILL"] = rejections.get("SL_TOO_FAR_AT_FILL", 0) + 1
             i += 1; continue
-
         tp_weights = sig["tp_weights"]
         single = sig["lot"] <= 0.015
         rem_w = 1.0; realized = 0.0; hit1, hit2 = False, False
         active_sl = sl
         exit_bar = min(end - 1, i + max_hold)
         be_trigger = fill + risk if direction == "BUY" else fill - risk
-
         for j in range(i + 1, min(end, i + max_hold + 1)):
-            h = float(p_df["high"].iloc[j]); l = float(p_df["low"].iloc[j])
-            c = float(p_df["close"].iloc[j])
+            h = float(p_df["high"].iloc[j]); l = float(p_df["low"].iloc[j]); c = float(p_df["close"].iloc[j])
             if single:
                 if direction == "BUY":
-                    if l <= active_sl:
-                        realized = (active_sl - cost_half - fill) / risk; exit_bar = j; break
-                    if h >= tp2:
-                        realized = (tp2 - cost_half - fill) / risk; exit_bar = j; break
+                    if l <= active_sl: realized = (active_sl - cost_half - fill) / risk; exit_bar = j; break
+                    if h >= tp2: realized = (tp2 - cost_half - fill) / risk; exit_bar = j; break
                     if h >= tp1: active_sl = max(active_sl, fill + cost_half)
                     elif h >= be_trigger: active_sl = max(active_sl, fill)
                 else:
-                    if h >= active_sl:
-                        realized = (fill - (active_sl + cost_half)) / risk; exit_bar = j; break
-                    if l <= tp2:
-                        realized = (fill - (tp2 + cost_half)) / risk; exit_bar = j; break
+                    if h >= active_sl: realized = (fill - (active_sl + cost_half)) / risk; exit_bar = j; break
+                    if l <= tp2: realized = (fill - (tp2 + cost_half)) / risk; exit_bar = j; break
                     if l <= tp1: active_sl = min(active_sl, fill - cost_half)
                     elif l <= be_trigger: active_sl = min(active_sl, fill)
                 if j == min(end - 1, i + max_hold):
@@ -1290,8 +1179,7 @@ def simulate(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame
                 continue
             if direction == "BUY":
                 if l <= active_sl:
-                    realized += rem_w * (((active_sl - cost_half) - fill) / risk)
-                    rem_w = 0; exit_bar = j; break
+                    realized += rem_w * (((active_sl - cost_half) - fill) / risk); rem_w = 0; exit_bar = j; break
                 if not hit1 and h >= tp1:
                     hit1 = True; w1 = tp_weights[0]
                     if w1 > 0: realized += w1 * (((tp1 - cost_half) - fill) / risk); rem_w -= w1
@@ -1302,15 +1190,12 @@ def simulate(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame
                     active_sl = max(active_sl, tp1)
                     if rem_w <= EPS: exit_bar = j; break
                 if h >= tp3 and rem_w > EPS:
-                    realized += rem_w * (((tp3 - cost_half) - fill) / risk)
-                    rem_w = 0; exit_bar = j; break
+                    realized += rem_w * (((tp3 - cost_half) - fill) / risk); rem_w = 0; exit_bar = j; break
                 if j == min(end - 1, i + max_hold) and rem_w > EPS:
-                    realized += rem_w * (((c - cost_half) - fill) / risk)
-                    rem_w = 0; exit_bar = j
+                    realized += rem_w * (((c - cost_half) - fill) / risk); rem_w = 0; exit_bar = j
             else:
                 if h >= active_sl:
-                    realized += rem_w * ((fill - (active_sl + cost_half)) / risk)
-                    rem_w = 0; exit_bar = j; break
+                    realized += rem_w * ((fill - (active_sl + cost_half)) / risk); rem_w = 0; exit_bar = j; break
                 if not hit1 and l <= tp1:
                     hit1 = True; w1 = tp_weights[0]
                     if w1 > 0: realized += w1 * ((fill - (tp1 + cost_half)) / risk); rem_w -= w1
@@ -1321,19 +1206,15 @@ def simulate(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame
                     active_sl = min(active_sl, tp1)
                     if rem_w <= EPS: exit_bar = j; break
                 if l <= tp3 and rem_w > EPS:
-                    realized += rem_w * ((fill - (tp3 + cost_half)) / risk)
-                    rem_w = 0; exit_bar = j; break
+                    realized += rem_w * ((fill - (tp3 + cost_half)) / risk); rem_w = 0; exit_bar = j; break
                 if j == min(end - 1, i + max_hold) and rem_w > EPS:
-                    realized += rem_w * ((fill - (c + cost_half)) / risk)
-                    rem_w = 0; exit_bar = j
-
+                    realized += rem_w * ((fill - (c + cost_half)) / risk); rem_w = 0; exit_bar = j
         rf = float(sig["risk_pct"]) / 100.0
         equity *= max(0.05, 1.0 + realized * rf)
         eq_curve.append(equity); trade_rs.append(realized)
         peak = max(peak, equity)
         max_dd = max(max_dd, (peak - equity) / max(peak, EPS))
         i = exit_bar + cooldown_bars
-
     trades = len(trade_rs)
     wins = sum(1 for r in trade_rs if r > 0)
     gw = sum(r for r in trade_rs if r > 0)
@@ -1343,7 +1224,6 @@ def simulate(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame
     std = float(np.std(trade_rs, ddof=1)) if trades > 1 else 0.0
     t = (exp / (std / math.sqrt(trades) + EPS)) if trades > 1 else 0.0
     wr = (wins / trades) * 100.0 if trades > 0 else 0.0
-
     return {"trades": trades, "wins": wins, "win_rate_pct": round(wr, 1),
             "profit_factor": round(pf, 2), "expectancy_r": round(exp, 3),
             "t_stat_r": round(t, 2),
@@ -1352,8 +1232,7 @@ def simulate(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataFrame
             "equity_curve": eq_curve}
 
 
-def _fold_ok(fr: Dict[str, Any], min_fold: int, max_neg: float,
-              min_fold_e: float) -> Tuple[bool, str]:
+def _fold_ok(fr, min_fold, max_neg, min_fold_e):
     tr = int(fr.get("trades", 0)); e = float(fr.get("expectancy_r", 0.0))
     if tr == 0: return True, "EMPTY"
     if tr < min_fold: return True, f"SKIP({tr})"
@@ -1362,10 +1241,7 @@ def _fold_ok(fr: Dict[str, Any], min_fold: int, max_neg: float,
     return True, "OK"
 
 
-def optimize_strategy(strategy: str, p_df: pd.DataFrame, c_df: pd.DataFrame,
-                       m_df: Optional[pd.DataFrame], eur_df: Optional[pd.DataFrame],
-                       sym_cfg: Dict, mode_cfg: Dict, auditor: ForensicAuditor,
-                       symbol: str, mode: str) -> Dict[str, Any]:
+def optimize_strategy(strategy, p_df, c_df, m_df, eur_df, sym_cfg, mode_cfg, auditor, symbol, mode):
     cfg = STRATEGIES_CONFIG[strategy]
     max_bars = int(GLOBAL_CONFIG["max_bt_bars"])
     bt = p_df.tail(max_bars).reset_index(drop=True) if len(p_df) > max_bars else p_df
@@ -1373,22 +1249,17 @@ def optimize_strategy(strategy: str, p_df: pd.DataFrame, c_df: pd.DataFrame,
     split = max(100, int(n * GLOBAL_CONFIG["is_split_ratio"]))
     split = min(split, n - 40)
     min_tr = int(GLOBAL_CONFIG["min_is_trades"])
-
-    def _score(res: Dict[str, Any]) -> float:
-        penalty = (0.0 if res["trades"] >= min_tr
-                   else (min_tr - res["trades"]) * 5.0)
+    def _score(res):
+        penalty = (0.0 if res["trades"] >= min_tr else (min_tr - res["trades"]) * 5.0)
         return (res["expectancy_r"] * 25.0 + res["t_stat_r"] * 3.5
                 + min(res["profit_factor"], 3.5) * 8.0
                 + res["net_return_pct"] * 0.30
                 - res["max_drawdown_pct"] * 1.8 - penalty)
-
     best = dict(cfg["default"])
-    best_is = simulate(bt, c_df, m_df, eur_df, 60, split, sym_cfg, mode_cfg,
-                        strategy, best)
+    best_is = simulate(bt, c_df, m_df, eur_df, 60, split, sym_cfg, mode_cfg, strategy, best)
     best_is["_obj"] = _score(best_is)
-
     grid = cfg["grid"]; param_keys = cfg["params"]
-    rejections: Dict[str, int] = {}
+    rejections = {}
     for k1 in grid[param_keys[0]]:
         for k2 in grid[param_keys[1]]:
             p = {param_keys[0]: k1, param_keys[1]: k2}
@@ -1397,10 +1268,7 @@ def optimize_strategy(strategy: str, p_df: pd.DataFrame, c_df: pd.DataFrame,
             res["_obj"] = _score(res)
             if res["_obj"] > best_is["_obj"]:
                 best_is = res; best = p
-
-    oos = simulate(bt, c_df, m_df, eur_df, split, n, sym_cfg, mode_cfg,
-                    strategy, best, rejections=rejections)
-
+    oos = simulate(bt, c_df, m_df, eur_df, split, n, sym_cfg, mode_cfg, strategy, best, rejections=rejections)
     n_folds = int(GLOBAL_CONFIG["n_walk_forward_folds"])
     oos_range = n - split
     fold_size = max(20, oos_range // n_folds)
@@ -1409,17 +1277,14 @@ def optimize_strategy(strategy: str, p_df: pd.DataFrame, c_df: pd.DataFrame,
     for k in range(n_folds):
         fold_end = split + fold_size * (k + 1) if k < n_folds - 1 else n
         if fold_end <= fold_start: break
-        fr = simulate(bt, c_df, m_df, eur_df, fold_start, fold_end, sym_cfg,
-                       mode_cfg, strategy, best)
+        fr = simulate(bt, c_df, m_df, eur_df, fold_start, fold_end, sym_cfg, mode_cfg, strategy, best)
         folds.append(fr); fold_start = fold_end
-
     min_oos_tr = int(GLOBAL_CONFIG["min_oos_trades"])
     min_fold = int(GLOBAL_CONFIG["min_fold_trades"])
     max_neg = float(GLOBAL_CONFIG["max_fold_neg_r"])
     min_fold_e = float(GLOBAL_CONFIG["min_fold_e"])
     fold_results = [_fold_ok(f, min_fold, max_neg, min_fold_e) for f in folds]
     folds_ok = all(ok for ok, _ in fold_results)
-
     is_ok = (best_is["trades"] >= int(GLOBAL_CONFIG["min_is_trades"])
              and best_is["profit_factor"] >= float(GLOBAL_CONFIG["min_is_pf"])
              and best_is["expectancy_r"] >= float(GLOBAL_CONFIG["min_is_e"]))
@@ -1427,25 +1292,17 @@ def optimize_strategy(strategy: str, p_df: pd.DataFrame, c_df: pd.DataFrame,
               and oos["profit_factor"] >= float(GLOBAL_CONFIG["min_oos_pf"])
               and oos["expectancy_r"] >= float(GLOBAL_CONFIG["min_oos_e"]))
     healthy = is_ok and oos_ok and folds_ok
-
     failures = []
-    if best_is["trades"] < int(GLOBAL_CONFIG["min_is_trades"]):
-        failures.append(f"IS_TRADES({best_is['trades']})")
-    if best_is["profit_factor"] < float(GLOBAL_CONFIG["min_is_pf"]):
-        failures.append(f"IS_PF({best_is['profit_factor']:.2f})")
-    if best_is["expectancy_r"] < float(GLOBAL_CONFIG["min_is_e"]):
-        failures.append(f"IS_E({best_is['expectancy_r']:+.3f})")
+    if best_is["trades"] < int(GLOBAL_CONFIG["min_is_trades"]): failures.append(f"IS_TRADES({best_is['trades']})")
+    if best_is["profit_factor"] < float(GLOBAL_CONFIG["min_is_pf"]): failures.append(f"IS_PF({best_is['profit_factor']:.2f})")
+    if best_is["expectancy_r"] < float(GLOBAL_CONFIG["min_is_e"]): failures.append(f"IS_E({best_is['expectancy_r']:+.3f})")
     if oos["trades"] < min_oos_tr: failures.append(f"OOS_TRADES({oos['trades']})")
-    if oos["profit_factor"] < float(GLOBAL_CONFIG["min_oos_pf"]):
-        failures.append(f"OOS_PF({oos['profit_factor']:.2f})")
-    if oos["expectancy_r"] < float(GLOBAL_CONFIG["min_oos_e"]):
-        failures.append(f"OOS_E({oos['expectancy_r']:+.3f})")
+    if oos["profit_factor"] < float(GLOBAL_CONFIG["min_oos_pf"]): failures.append(f"OOS_PF({oos['profit_factor']:.2f})")
+    if oos["expectancy_r"] < float(GLOBAL_CONFIG["min_oos_e"]): failures.append(f"OOS_E({oos['expectancy_r']:+.3f})")
     for k, (ok, tag) in enumerate(fold_results):
         if not ok: failures.append(f"F{k+1}({tag})")
-
     status = "HEALTHY" if healthy else "UNPROVEN"
     gate = "PASS" if not failures else " | ".join(failures)
-
     auditor.log("STRATEGY_VALIDATION", symbol, f"{mode}:{strategy}",
                 mode_cfg["primary_tf"], status,
                 f"IS={best_is['trades']}t(PF:{best_is['profit_factor']:.2f},E:{best_is['expectancy_r']:+.3f}) | "
@@ -1456,13 +1313,12 @@ def optimize_strategy(strategy: str, p_df: pd.DataFrame, c_df: pd.DataFrame,
                  "oos": {k: v for k, v in oos.items() if k != "equity_curve"},
                  "folds": [{k: v for k, v in f.items() if k != "equity_curve"} for f in folds],
                  "rejections": dict(sorted(rejections.items(), key=lambda x: -x[1])[:6])})
-
     return {"strategy": strategy, "mode": mode, "params": best,
             "is": best_is, "oos": oos, "folds": folds,
             "healthy": healthy, "gate_reason": gate}
 
 
-def render_chart(results: List[Dict[str, Any]], path: str) -> None:
+def render_chart(results, path):
     n = max(len(results), 1); rows = max(1, math.ceil(n / 2))
     fig, axes = plt.subplots(rows, 2, figsize=(13, 3.6 * rows), dpi=130)
     fig.patch.set_facecolor("#0d1117")
@@ -1470,14 +1326,12 @@ def render_chart(results: List[Dict[str, Any]], path: str) -> None:
     for idx, ax in enumerate(flat):
         ax.set_facecolor("#161b22"); ax.tick_params(colors="#c9d1d9", labelsize=8)
         for sp in ax.spines.values(): sp.set_color("#30363d")
-        if idx >= len(results):
-            ax.set_visible(False); continue
+        if idx >= len(results): ax.set_visible(False); continue
         r = results[idx]
         is_eq, oos_eq = r["is"]["equity_curve"], r["oos"]["equity_curve"]
         scale = is_eq[-1] if is_eq else 1.0
         comb = list(is_eq) + [scale * x for x in oos_eq[1:]]
-        if not comb:
-            ax.set_visible(False); continue
+        if not comb: ax.set_visible(False); continue
         xs = list(range(len(comb))); sx = max(0, len(is_eq) - 1)
         ax.plot(xs[:sx+1], comb[:sx+1], color="#58a6ff", lw=1.8, label="IS")
         if len(comb) > sx + 1:
@@ -1495,17 +1349,16 @@ def render_chart(results: List[Dict[str, Any]], path: str) -> None:
         ax.grid(color="#21262d", lw=0.6)
         ax.legend(loc="upper left", fontsize=7.5, facecolor="#0d1117",
                   edgecolor="#30363d", labelcolor="#c9d1d9")
-    fig.suptitle(f"XAUUSD V7.0 (V5.2) Triple-Edge | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
+    fig.suptitle(f"XAUUSD V7.0 (V5.2.1) Triple-Edge | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
                  color="#f0f6fc", fontsize=11, fontweight="bold", y=0.99)
     plt.tight_layout(rect=[0, 0, 1, 0.96])
     fig.savefig(path, facecolor=fig.get_facecolor()); plt.close(fig)
 
 
-def _esc(v: Any) -> str: return html.escape(str(v), quote=False)
+def _esc(v): return html.escape(str(v), quote=False)
 
 
-def _tg(method: str, payload: Optional[Dict] = None, files: Optional[Dict] = None,
-        timeout: float = 12.0) -> Optional[Dict]:
+def _tg(method, payload=None, files=None, timeout=12.0):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token: return None
     url = f"https://api.telegram.org/bot{token}/{method}"
@@ -1520,16 +1373,11 @@ def _tg(method: str, payload: Optional[Dict] = None, files: Optional[Dict] = Non
                 try:
                     d = r.json()
                     return d if d.get("ok") else None
-                except ValueError:
-                    return None
+                except ValueError: return None
             if r.status_code == 429:
-                try:
-                    ra = float(r.json().get("parameters", {}).get("retry_after", backoff))
-                except (ValueError, TypeError):
-                    ra = backoff
-                time.sleep(min(ra + 0.5, 15.0))
-                backoff *= 2.0
-                continue
+                try: ra = float(r.json().get("parameters", {}).get("retry_after", backoff))
+                except (ValueError, TypeError): ra = backoff
+                time.sleep(min(ra + 0.5, 15.0)); backoff *= 2.0; continue
             if r.status_code >= 500:
                 time.sleep(backoff); backoff *= 2.0; continue
             return None
@@ -1538,7 +1386,7 @@ def _tg(method: str, payload: Optional[Dict] = None, files: Optional[Dict] = Non
     return None
 
 
-def tg_send(text: str, chat_id: Optional[str] = None) -> bool:
+def tg_send(text, chat_id=None):
     chat = (chat_id or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
     if not chat: return False
     return _tg("sendMessage", {"chat_id": chat, "text": text,
@@ -1546,7 +1394,7 @@ def tg_send(text: str, chat_id: Optional[str] = None) -> bool:
                                 "disable_web_page_preview": True}) is not None
 
 
-def tg_send_photo(path: str, caption: str = "") -> bool:
+def tg_send_photo(path, caption=""):
     chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not chat or not Path(path).exists(): return False
     try:
@@ -1554,11 +1402,10 @@ def tg_send_photo(path: str, caption: str = "") -> bool:
             return _tg("sendPhoto",
                        {"chat_id": chat, "caption": caption, "parse_mode": "HTML"},
                        files={"photo": f}, timeout=25.0) is not None
-    except OSError:
-        return False
+    except OSError: return False
 
 
-def dc_send(text: str) -> None:
+def dc_send(text):
     url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     if not url: return
     clean = (html.unescape(text).replace("<b>", "**").replace("</b>", "**")
@@ -1573,7 +1420,7 @@ def dc_send(text: str) -> None:
         except requests.RequestException: time.sleep(2.0)
 
 
-def fmt_signal(sig: Dict, digits: int) -> str:
+def fmt_signal(sig, digits):
     e = format_price(sig["entry"], digits)
     emin = format_price(sig["entry_min"], digits)
     emax = format_price(sig["entry_max"], digits)
@@ -1588,7 +1435,6 @@ def fmt_signal(sig: Dict, digits: int) -> str:
     strat_icon = {"TREND": "📈", "RANGE": "🔄", "BREAKOUT": "🚀"}.get(sig["strategy"], "🎯")
     confirmed = sig.get("confirmed_by", [sig["strategy"]])
     confirm_str = " + ".join(confirmed) if len(confirmed) > 1 else confirmed[0]
-
     if lot <= 0.015:
         exec_plan = ("🎯 <b>EKSEKUSI 0.01 LOT</b>\n"
                      f"  • CLOSE 100% di <b>TP2</b> ({tp2})\n"
@@ -1600,9 +1446,7 @@ def fmt_signal(sig: Dict, digits: int) -> str:
                      f"  • TP1: {tp1} → close {w1*100:.0f}% | SL→BE\n"
                      f"  • TP2: {tp2} → close {w2*100:.0f}% | SL→TP1\n"
                      f"  • TP3: {tp3} → close {w3*100:.0f}% (runner)")
-
     lines = []
-    # V5.2: stale warning
     bar_ts_utc = sig.get("bar_ts_utc")
     if bar_ts_utc:
         try:
@@ -1612,20 +1456,16 @@ def fmt_signal(sig: Dict, digits: int) -> str:
                 lines.append(f"⚠️ <b>CATCH-UP SIGNAL</b> — bar dari {age_min:.0f} menit lalu")
                 lines.append("")
         except ValueError: pass
-
     lines.extend([f"{strat_icon} <b>XAUUSD {sig['mode']}</b> | <b>{sig['direction']}</b>",
                   "━━━━━━━━━━━━━━━━━━━━━━━━",
                   f"⏰ Signal: {utc_now().strftime('%H:%M UTC')} | Bar: {bar_ts_utc or '—'}",
                   f"🎯 Strategy: <b>{confirm_str}</b> | Regime: <b>{sig['regime']}</b>"])
-
     if sig["strategy"] == "TREND":
-        lines.append(f"📊 ADX {sig.get('adx', 0):.1f} | ER {sig.get('er', 0):.2f} | "
-                     f"Slope {sig.get('slope', 0):+.2f}")
+        lines.append(f"📊 ADX {sig.get('adx', 0):.1f} | ER {sig.get('er', 0):.2f} | Slope {sig.get('slope', 0):+.2f}")
     elif sig["strategy"] == "RANGE":
         lines.append(f"📊 ADX {sig.get('adx', 0):.1f} | Z {sig.get('zscore', 0):+.2f}")
     elif sig["strategy"] == "BREAKOUT":
         lines.append(f"📊 Vol-Z {sig.get('vol_z', 0):+.2f}")
-
     lines.extend([f"🌐 EURUSD: {sig.get('eur_bias', '—')} | CTX: {sig.get('ctx_bias', '—')}",
                   f"📈 OOS PF: {float(sig['oos_pf']):.2f}",
                   "",
@@ -1640,14 +1480,12 @@ def fmt_signal(sig: Dict, digits: int) -> str:
     return "\n".join(lines)
 
 
-def fmt_check(db: SignalDatabase) -> str:
-    L = [f"📊 <b>BOT V7.0 (V5.2)</b> | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
+def fmt_check(db):
+    L = [f"📊 <b>BOT V7.0 (V5.2.1)</b> | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
          "━━━━━━━━━━━━━━━━━━━━━━━━",
          f"💵 ${GLOBAL_CONFIG['account_balance_usd']:.2f} | "
          f"📈 Today: {db.count_today()}/{GLOBAL_CONFIG['max_daily_signals_total']}",
          f"📡 Emit: {'ON' if GLOBAL_CONFIG['emit_signals'] else 'VALIDATE-ONLY'}", ""]
-
-    # Watermark info (V5.2)
     L.append("<b>🚩 Catch-up Watermarks</b>")
     for sym in SYMBOLS_CONFIG:
         for tf in ("M15", "H1"):
@@ -1659,13 +1497,11 @@ def fmt_check(db: SignalDatabase) -> str:
             else:
                 L.append(f"  • {sym}/{tf}: <i>belum diproses</i>")
     L.append("")
-
     eur = _load_raw(db, "EURUSD", "H4", ttl=24.0)
     if eur is not None and not eur.empty:
         eur_df = compute_indicators(eur, float(EURUSD_CFG["tick_size"]))
         L.append(f"🌐 EURUSD: {_eur_bias(eur_df, eur_df['timestamp'].iloc[-1])}")
         L.append("")
-
     L.append("<b>🔬 Strategy Validation</b>")
     any_v = False
     for strat_key in ["TREND", "RANGE", "BREAKOUT"]:
@@ -1686,26 +1522,23 @@ def fmt_check(db: SignalDatabase) -> str:
             except (json.JSONDecodeError, KeyError, TypeError): continue
     if not any_v: L.append("  <i>Belum ada cache.</i>")
     L.append("")
-
     L.append("<b>📍 Last Signal</b>")
     for sym in SYMBOLS_CONFIG:
         last = db.last_signal(sym)
         if last:
             try:
-                px = format_price(float(last["entry"]),
-                                   int(SYMBOLS_CONFIG[sym]["digits"]))
-                L.append(f"  • {sym}: <b>{last['direction']}</b> @ {px} "
-                         f"({last['mode']}:{last.get('strategy', '?')})")
+                px = format_price(float(last["entry"]), int(SYMBOLS_CONFIG[sym]["digits"]))
+                L.append(f"  • {sym}: <b>{last['direction']}</b> @ {px} ({last['mode']}:{last.get('strategy', '?')})")
             except (ValueError, TypeError): pass
         else:
             L.append(f"  • {sym}: <i>belum ada</i>")
     return "\n".join(L)
 
 
-def poll_tg(db: SignalDatabase, auditor: ForensicAuditor) -> None:
+def poll_tg(db, auditor):
     if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip(): return
     last = db.get_state("tg_id")
-    payload: Dict = {"timeout": 0, "allowed_updates": ["message"]}
+    payload = {"timeout": 0, "allowed_updates": ["message"]}
     if last:
         try: payload["offset"] = int(last) + 1
         except ValueError: pass
@@ -1722,7 +1555,7 @@ def poll_tg(db: SignalDatabase, auditor: ForensicAuditor) -> None:
                 if chat: tg_send(fmt_check(db), chat_id=chat)
             elif text == "/start":
                 if chat:
-                    tg_send("🤖 <b>XAUUSD V7.0 (V5.2 Catch-Up)</b>\n"
+                    tg_send("🤖 <b>XAUUSD V7.0 (V5.2.1)</b>\n"
                             "Trend + Range + Breakout portfolio\n\n"
                             "/check  — status portfolio\n"
                             "/chart  — chart equity backtest\n"
@@ -1738,28 +1571,21 @@ def poll_tg(db: SignalDatabase, auditor: ForensicAuditor) -> None:
             elif text == "/chart":
                 if chat and Path(GLOBAL_CONFIG["chart_path"]).exists():
                     tg_send_photo(GLOBAL_CONFIG["chart_path"],
-                                   f"📈 XAUUSD V7.0 (V5.2) — "
-                                   f"{utc_now().strftime('%Y-%m-%d %H:%M UTC')}")
+                                   f"📈 XAUUSD V7.0 (V5.2.1) — {utc_now().strftime('%Y-%m-%d %H:%M UTC')}")
                 elif chat:
                     tg_send("⚠️ Chart belum tersedia.", chat_id=chat)
             elif text == "/reset":
                 n = db.delete_state_prefix("strat_")
-                tg_send(f"♻️ Cache strategi di-reset ({n} key). "
-                        f"Validasi ulang pada cycle berikutnya.", chat_id=chat)
+                tg_send(f"♻️ Cache strategi di-reset ({n} key).", chat_id=chat)
             elif text == "/reset_watermark":
                 n = db.delete_state_prefix("last_bar_")
-                tg_send(f"♻️ Watermark di-reset ({n} key). "
-                        f"Catch-up akan reprocess dari lookback.", chat_id=chat)
+                tg_send(f"♻️ Watermark di-reset ({n} key).", chat_id=chat)
         except Exception as exc:
             logger.exception("poll_tg handler: %s", exc)
         if uid > 0: db.set_state("tg_id", str(uid))
 
 
-def load_or_validate(sym: str, mode: str, strat: str,
-                      v_p: pd.DataFrame, v_c: pd.DataFrame, v_m: Optional[pd.DataFrame],
-                      eur: Optional[pd.DataFrame], sym_cfg: Dict, mode_cfg: Dict,
-                      db: SignalDatabase, auditor: ForensicAuditor
-                      ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+def load_or_validate(sym, mode, strat, v_p, v_c, v_m, eur, sym_cfg, mode_cfg, db, auditor):
     ttl = int(GLOBAL_CONFIG["validation_ttl_hours"])
     key = f"strat_{strat}_{mode}_{STRATEGY_LOGIC_VERSION}"
     ts_key = f"strat_{strat}_{mode}_{STRATEGY_LOGIC_VERSION}_ts"
@@ -1775,21 +1601,17 @@ def load_or_validate(sym: str, mode: str, strat: str,
     else:
         logger.info("FORCE_REVALIDATE: skip cache for %s/%s/%s", sym, mode, strat)
     try:
-        live = optimize_strategy(strat, v_p, v_c, v_m, eur, sym_cfg, mode_cfg,
-                                   auditor, sym, mode)
+        live = optimize_strategy(strat, v_p, v_c, v_m, eur, sym_cfg, mode_cfg, auditor, sym, mode)
     except Exception as exc:
         logger.exception("opt %s/%s fail: %s", sym, mode, exc)
         return {"strategy": strat, "mode": mode,
                 "params": dict(STRATEGIES_CONFIG[strat]["default"]),
                 "is": {"trades": 0, "profit_factor": 0.0},
                 "oos": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
-                "healthy": False,
-                "gate_reason": f"EXC: {str(exc)[:100]}"}, None
-
+                "healthy": False, "gate_reason": f"EXC: {str(exc)[:100]}"}, None
     summary = {"strategy": live["strategy"], "mode": live["mode"],
                "params": live["params"],
-               "is": {k: v for k, v in live["is"].items()
-                      if k not in ("equity_curve", "_obj")},
+               "is": {k: v for k, v in live["is"].items() if k not in ("equity_curve", "_obj")},
                "oos": {k: v for k, v in live["oos"].items() if k != "equity_curve"},
                "healthy": bool(live["healthy"]),
                "gate_reason": live["gate_reason"],
@@ -1801,72 +1623,46 @@ def load_or_validate(sym: str, mode: str, strat: str,
     return summary, live
 
 
-# =====================================================================
-# RUN MODE — dengan catch-up support (V5.2)
-# =====================================================================
-def run_mode(sym: str, mode: str, sym_cfg: Dict, mode_cfg: Dict,
-              frames: Dict[str, pd.DataFrame], eur: Optional[pd.DataFrame],
-              db: SignalDatabase, auditor: ForensicAuditor,
-              events: List[Dict], fresh: List[Dict],
-              catchup: bool = False) -> Optional[Dict]:
+def run_mode(sym, mode, sym_cfg, mode_cfg, frames, eur, db, auditor, events, fresh, catchup=False):
     p_tf, c_tf, m_tf = mode_cfg["primary_tf"], mode_cfg["context_tf"], mode_cfg["macro_tf"]
     required = [p_tf, c_tf] + ([m_tf] if m_tf else [])
     for tf in required:
         if tf not in frames:
             auditor.log("CYCLE", sym, mode, tf, "SKIP", f"TF_MISSING({tf})")
             return None
-
     ts = float(sym_cfg["tick_size"])
     raw_ttl = float(GLOBAL_CONFIG["raw_ohlcv_ttl_hours"])
-
     def load_cache(tf):
         c = _load_raw(db, sym, tf, ttl=raw_ttl)
         if c is None:
-            c = frames[tf].copy()
-            _cache_raw(db, sym, tf, c)
+            c = frames[tf].copy(); _cache_raw(db, sym, tf, c)
         return c
-
-    # Validation uses cached (potentially older) data — saves backtest time
     v_p = compute_indicators(load_cache(p_tf), ts)
     v_c = compute_indicators(load_cache(c_tf), ts)
     v_m = compute_indicators(load_cache(m_tf), ts) if m_tf else None
-    # Live evaluation uses FRESH data
     p_df = compute_indicators(frames[p_tf], ts)
     c_df = compute_indicators(frames[c_tf], ts)
     m_df = compute_indicators(frames[m_tf], ts) if m_tf else None
-
-    strategy_summaries: Dict[str, Dict[str, Any]] = {}
-    strategy_params: Dict[str, Dict[str, Any]] = {}
-    healthy_strategies: List[str] = []
-
+    strategy_summaries, strategy_params, healthy_strategies = {}, {}, []
     for strat in ["TREND", "RANGE", "BREAKOUT"]:
-        val, live = load_or_validate(sym, mode, strat, v_p, v_c, v_m, eur,
-                                        sym_cfg, mode_cfg, db, auditor)
+        val, live = load_or_validate(sym, mode, strat, v_p, v_c, v_m, eur, sym_cfg, mode_cfg, db, auditor)
         strategy_summaries[strat] = val
-        strategy_params[strat] = val.get("params",
-                                          dict(STRATEGIES_CONFIG[strat]["default"]))
+        strategy_params[strat] = val.get("params", dict(STRATEGIES_CONFIG[strat]["default"]))
         if live is not None: fresh.append(live)
-        if val.get("healthy", False):
-            healthy_strategies.append(strat)
-
+        if val.get("healthy", False): healthy_strategies.append(strat)
     if GLOBAL_CONFIG["enforce_oos_gate"] is False:
         healthy_strategies = ["TREND", "RANGE", "BREAKOUT"]
         auditor.log("GATE", sym, mode, p_tf, "BYPASS", "enforce_oos_gate=False")
     elif not healthy_strategies:
         auditor.log("GATE", sym, mode, p_tf, "BLOCK_ALL", "0/3 strategies healthy",
-                    {"strategies": {k: v.get("gate_reason", "")
-                                    for k, v in strategy_summaries.items()}})
+                    {"strategies": {k: v.get("gate_reason", "") for k, v in strategy_summaries.items()}})
         return None
     else:
-        auditor.log("GATE", sym, mode, p_tf, "OK",
-                    f"{len(healthy_strategies)}/3 healthy: {healthy_strategies}")
-
-    # Determine bars to process
+        auditor.log("GATE", sym, mode, p_tf, "OK", f"{len(healthy_strategies)}/3 healthy: {healthy_strategies}")
     if catchup:
         bar_indices = get_catchup_bar_indices(db, sym, p_tf, p_df)
         if not bar_indices:
-            auditor.log("CATCHUP", sym, mode, p_tf, "NO_NEW_BARS",
-                        f"watermark up-to-date (last={get_last_processed_bar(db, sym, p_tf)})")
+            auditor.log("CATCHUP", sym, mode, p_tf, "NO_NEW_BARS", "watermark up-to-date")
             return None
         auditor.log("CATCHUP", sym, mode, p_tf, "PROCESSING",
                     f"{len(bar_indices)} bars: idx {bar_indices[0]}..{bar_indices[-1]}")
@@ -1875,49 +1671,33 @@ def run_mode(sym: str, mode: str, sym_cfg: Dict, mode_cfg: Dict,
         except Exception: return None
         if idx < 60: return None
         bar_indices = [idx]
-
-    last_emitted_sig: Optional[Dict] = None
+    last_emitted_sig = None
     emitted_count = 0
-
     for idx in bar_indices:
         bar_ts_py = p_df["timestamp"].iloc[idx].to_pydatetime()
-
-        # Evaluate
         sig = evaluate_portfolio(p_df, c_df, m_df, eur, idx, sym_cfg, mode_cfg,
                                   strategy_params, healthy_strategies)
-
         if sig["decision"] not in ("BUY", "SELL"):
             auditor.log("EVAL", sym, mode, p_tf, "NO_SIGNAL",
-                        f"bar={bar_ts_py.strftime('%m-%d %H:%M')} | {sig.get('reason','—')}")
+                        f"bar={bar_ts_py.strftime('%m-%d %H:%M')} | {sig.get('reason', '—')}")
             if catchup: advance_watermark(db, sym, p_tf, idx, p_df)
             continue
-
         direction = sig["direction"]
-
-        # Close-guard: LIVE only (skip in catchup — historical bars are informative)
         if not catchup:
             near_close, nc_reason = is_near_close(sym_cfg["market_type"],
                                                     guard_min=int(GLOBAL_CONFIG["close_guard_min"]))
             if near_close:
                 auditor.log("CLOSE_GUARD", sym, mode, p_tf, "BLOCK", nc_reason)
                 return None
-                # NOTE: don't advance watermark — retry next cycle when closer to signal window
-
-        # News blackout: per-bar (uses bar_ts, so historical accuracy preserved)
         black, black_r = check_news_at(bar_ts_py, sym_cfg["currencies"], events)
         if black:
             auditor.log("NEWS", sym, mode, p_tf, "BLOCK",
                         f"{black_r} @ bar {bar_ts_py.strftime('%m-%d %H:%M')}")
             if catchup: advance_watermark(db, sym, p_tf, idx, p_df)
             continue
-
-        # Daily limit
         if db.count_today() >= GLOBAL_CONFIG["max_daily_signals_total"]:
             auditor.log("DAILY", sym, mode, p_tf, "BLOCK", "MAX_DAILY")
-            # Don't advance watermark — retry after midnight
             return last_emitted_sig
-
-        # Cooldown
         strat_name = sig["strategy"]
         ok, cd = db.check_cooldown(sym, mode, strat_name, direction,
                                     int(mode_cfg["cooldown_minutes"]),
@@ -1927,57 +1707,42 @@ def run_mode(sym: str, mode: str, sym_cfg: Dict, mode_cfg: Dict,
                         f"{cd} @ bar {bar_ts_py.strftime('%m-%d %H:%M')}")
             if catchup: advance_watermark(db, sym, p_tf, idx, p_df)
             continue
-
-        # Enrich signal
-        sig["symbol"] = sym
-        sig["mode"] = mode
+        sig["symbol"] = sym; sig["mode"] = mode
         sig["timestamp_utc"] = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
         sig["oos_pf"] = float(strategy_summaries.get(strat_name, {})
                               .get("oos", {}).get("profit_factor", 0.0))
-
         if not GLOBAL_CONFIG["emit_signals"]:
             auditor.log("EMIT", sym, mode, p_tf, "SKIP",
                         f"emit_disabled | {strat_name}:{direction} @ bar {bar_ts_py.strftime('%m-%d %H:%M')}")
             if catchup: advance_watermark(db, sym, p_tf, idx, p_df)
             continue
-
-        # Record + notify
-        try:
-            db.record(sig)
+        try: db.record(sig)
         except sqlite3.Error as exc:
             auditor.log("DB", sym, mode, p_tf, "ERROR", str(exc)[:100])
             if catchup: advance_watermark(db, sym, p_tf, idx, p_df)
             continue
-
         auditor.log("SIGNAL_EMITTED", sym, mode, p_tf, "SENT",
                     f"{strat_name}:{direction} @ {sig['entry']} | bar {bar_ts_py.strftime('%m-%d %H:%M')}",
                     {"strategy": strat_name, "confirmed_by": sig.get("confirmed_by", []),
                      "entry": sig["entry"], "sl": sig["sl"], "lot": sig["lot"],
                      "risk_pct": sig["risk_pct"], "regime": sig["regime"],
                      "bar_ts": sig.get("bar_ts_utc")})
-
-        # Notify (with throttle for catch-up)
         try:
             text = fmt_signal(sig, int(sym_cfg["digits"]))
             tg_send(text); dc_send(text)
             emitted_count += 1
-            # Throttle only if multiple signals in one run
             if catchup and emitted_count > 1:
                 time.sleep(float(GLOBAL_CONFIG["telegram_throttle_sec"]))
-        except Exception as exc:
-            logger.exception("notify: %s", exc)
-
+        except Exception as exc: logger.exception("notify: %s", exc)
         last_emitted_sig = sig
         if catchup: advance_watermark(db, sym, p_tf, idx, p_df)
-
     if catchup and bar_indices:
         logger.info("CATCHUP %s/%s: done — %d signals emitted from %d bars",
                     sym, mode, emitted_count, len(bar_indices))
-
     return last_emitted_sig
 
 
-def _needed_tfs() -> List[str]:
+def _needed_tfs():
     s = set()
     for cfg in MODE_CONFIG.values():
         s.add(cfg["primary_tf"]); s.add(cfg["context_tf"])
@@ -1985,22 +1750,20 @@ def _needed_tfs() -> List[str]:
     return sorted(s)
 
 
-def run_cycle(db: SignalDatabase, auditor: ForensicAuditor, catchup: bool = False) -> None:
+def run_cycle(db, auditor, catchup=False):
     start = time.time()
     logger.info("=== CYCLE START === (version=%s) emit=%s catchup=%s",
                 STRATEGY_LOGIC_VERSION, GLOBAL_CONFIG["emit_signals"], catchup)
     events = fetch_news(db, auditor)
     try: poll_tg(db, auditor)
     except Exception as exc: logger.exception("poll: %s", exc)
-
-    eur: Optional[pd.DataFrame] = None
+    eur = None
     try:
         eur = fetch_eur(db, auditor)
         if eur is not None and not eur.empty:
             logger.info("EURUSD bias: %s", _eur_bias(eur, eur["timestamp"].iloc[-1]))
     except Exception as exc: logger.warning("EUR: %s", exc)
-
-    fresh: List[Dict] = []
+    fresh = []
     for sym, cfg in SYMBOLS_CONFIG.items():
         open_m, r = is_market_open(cfg["market_type"])
         if not open_m:
@@ -2011,8 +1774,7 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor, catchup: bool = Fals
         except Exception as exc:
             logger.exception("fetch %s: %s", sym, exc); continue
         if not frames:
-            auditor.log("DATA", sym, "ALL", "ALL", "NO_FRAMES")
-            continue
+            auditor.log("DATA", sym, "ALL", "ALL", "NO_FRAMES"); continue
         auditor.log("DATA", sym, "ALL", "ALL", "OK", f"sources={sources}",
                     {"frames": {k: len(v) for k, v in frames.items()}})
         for mode, m_cfg in MODE_CONFIG.items():
@@ -2021,13 +1783,11 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor, catchup: bool = Fals
                           auditor, events, fresh, catchup=catchup)
             except Exception as exc:
                 logger.exception("mode %s/%s: %s", sym, mode, exc)
-
     if fresh:
         try:
             render_chart(fresh, GLOBAL_CONFIG["chart_path"])
             logger.info("Chart: %s (%d)", GLOBAL_CONFIG["chart_path"], len(fresh))
         except Exception as exc: logger.warning("chart: %s", exc)
-
     try:
         if auditor.entries:
             db.save_audit(auditor.entries); auditor.entries.clear()
@@ -2035,7 +1795,7 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor, catchup: bool = Fals
     logger.info("=== CYCLE END (%.1fs) ===", time.time() - start)
 
 
-def _verify_broker_config(cfg: Dict[str, Any], sym_cfg: Dict[str, Any]) -> None:
+def _verify_broker_config(cfg, sym_cfg):
     tick_val = float(sym_cfg["tick_value_usd"])
     contract = float(sym_cfg["contract_size_usd_units"])
     lev = float(sym_cfg["leverage"])
@@ -2048,116 +1808,75 @@ def _verify_broker_config(cfg: Dict[str, Any], sym_cfg: Dict[str, Any]) -> None:
                 tick_val, contract, lev, margin_min, margin_pct)
     if margin_pct > 40.0:
         logger.warning("⚠️  BROKER CONFIG: margin 0.01 lot = %.2f%% balance (>40%%). "
-                       "VERIFIKASI tick_value_usd & contract_size_usd_units untuk broker Anda!",
-                       margin_pct)
+                       "VERIFIKASI tick_value_usd & contract_size_usd_units!", margin_pct)
     if contract < 0.5 or contract > 500.0:
-        logger.warning("⚠️  contract_size_usd_units=%.2f tidak lazim. "
-                       "Standar XAUUSD = 100 oz. Verifikasi!", contract)
+        logger.warning("⚠️  contract_size_usd_units=%.2f tidak lazim. Standar XAUUSD = 100 oz.", contract)
 
 
-def main() -> None:
+def main():
     import argparse
-    ap = argparse.ArgumentParser(
-        description="XAUUSD V7.0 Triple-Edge Portfolio Bot (V5.2 Catch-Up)")
-    ap.add_argument("--once", action="store_true",
-                    help="Satu siklus catch-up (proses semua bar tertutup) lalu keluar")
-    ap.add_argument("--live-once", action="store_true",
-                    help="Satu siklus single-bar (VPS behavior) lalu keluar")
-    ap.add_argument("--catchup", action="store_true",
-                    help="Force catch-up mode (implied by --once)")
-    ap.add_argument("--validate-only", action="store_true",
-                    help="Hanya validasi strategy (TIDAK emit signal)")
-    ap.add_argument("--force-revalidate", action="store_true",
-                    help="Abaikan cache validasi strategy")
-    ap.add_argument("--reset-strategy-cache", action="store_true",
-                    help="Hapus semua cache validasi strategy di DB lalu keluar")
-    ap.add_argument("--reset-watermark", action="store_true",
-                    help="Hapus semua watermark catch-up di DB lalu keluar")
+    ap = argparse.ArgumentParser(description="XAUUSD V7.0 V5.2.1 Catch-Up Bot")
+    ap.add_argument("--once", action="store_true", help="Single catch-up cycle")
+    ap.add_argument("--live-once", action="store_true", help="Single cycle, single-bar")
+    ap.add_argument("--catchup", action="store_true", help="Force catch-up mode")
+    ap.add_argument("--validate-only", action="store_true", help="Validate only, NO signals")
+    ap.add_argument("--force-revalidate", action="store_true")
+    ap.add_argument("--reset-strategy-cache", action="store_true")
+    ap.add_argument("--reset-watermark", action="store_true")
     args = ap.parse_args()
 
     if args.validate_only:
         GLOBAL_CONFIG["emit_signals"] = False
         logger.info("VALIDATE-ONLY mode: emit_signals=False")
 
-    # Determine catch-up mode
     catchup = False
     if args.catchup or args.once or os.getenv("CATCHUP", "false").lower() == "true":
         catchup = True
-    if args.live_once:
-        catchup = False
-    if args.validate_only:
-        catchup = False   # validation doesn't process bars
+    if args.live_once: catchup = False
+    if args.validate_only: catchup = False
 
     logger.info("╔══════════════════════════════════════════════════════════╗")
-    logger.info("║  XAUUSD V7.0 — TRIPLE-EDGE (V5.2 CATCH-UP EDITION)       ║")
-    logger.info("║  Trend + Range + Breakout Portfolio | Signal-Only       ║")
+    logger.info("║  XAUUSD V7.0 — TRIPLE-EDGE (V5.2.1 CATCH-UP HARDENED)    ║")
     logger.info("╚══════════════════════════════════════════════════════════╝")
     logger.info("Account : %s | Balance: $%.2f | Risk/trade: %.2f%%",
-                GLOBAL_CONFIG["account_type"],
-                GLOBAL_CONFIG["account_balance_usd"],
+                GLOBAL_CONFIG["account_type"], GLOBAL_CONFIG["account_balance_usd"],
                 GLOBAL_CONFIG["risk_per_trade_pct"])
     logger.info("DB      : %s | Chart: %s",
                 GLOBAL_CONFIG["db_path"], GLOBAL_CONFIG["chart_path"])
     logger.info("News    : %s | OOS gate: %s | Emit: %s | Catchup: %s",
-                GLOBAL_CONFIG["enable_news_blackout"],
-                GLOBAL_CONFIG["enforce_oos_gate"],
+                GLOBAL_CONFIG["enable_news_blackout"], GLOBAL_CONFIG["enforce_oos_gate"],
                 GLOBAL_CONFIG["emit_signals"], catchup)
     logger.info("StrategyLogicVersion: %s", STRATEGY_LOGIC_VERSION)
-    if catchup:
-        logger.info("Catch-up: max %d bars | max %dh lookback",
-                    GLOBAL_CONFIG["max_catchup_bars"],
-                    GLOBAL_CONFIG["max_catchup_hours"])
-    logger.info("Gates: IS(≥%dt PF≥%.2f E≥%.2f) OOS(≥%dt PF≥%.2f E≥%.2f) fold(≥%dt E≥%.2f)",
-                GLOBAL_CONFIG["min_is_trades"], GLOBAL_CONFIG["min_is_pf"],
-                GLOBAL_CONFIG["min_is_e"], GLOBAL_CONFIG["min_oos_trades"],
-                GLOBAL_CONFIG["min_oos_pf"], GLOBAL_CONFIG["min_oos_e"],
-                GLOBAL_CONFIG["min_fold_trades"], GLOBAL_CONFIG["min_fold_e"])
-
     for _sym, _cfg in SYMBOLS_CONFIG.items():
         _verify_broker_config(GLOBAL_CONFIG, _cfg)
-
     if not os.getenv("TELEGRAM_BOT_TOKEN") and not os.getenv("DISCORD_WEBHOOK_URL"):
         logger.warning("⚠️  Tidak ada channel notifikasi — signal hanya masuk DB")
-
     try:
         db = SignalDatabase(GLOBAL_CONFIG["db_path"])
     except sqlite3.Error as exc:
-        logger.critical("DB init failed: %s", exc)
-        sys.exit(1)
-
+        logger.critical("DB init failed: %s", exc); sys.exit(1)
     if args.reset_strategy_cache:
         n = db.delete_state_prefix("strat_")
-        logger.info("✅ Strategy cache reset: %d keys dihapus", n)
-        db.close(); return
-
+        logger.info("✅ Strategy cache reset: %d keys", n); db.close(); return
     if args.reset_watermark:
         n = db.delete_state_prefix("last_bar_")
-        logger.info("✅ Watermark reset: %d keys dihapus", n)
-        db.close(); return
-
+        logger.info("✅ Watermark reset: %d keys", n); db.close(); return
     if args.force_revalidate:
         GLOBAL_CONFIG["force_revalidate"] = True
         n = db.delete_state_prefix("strat_")
-        logger.info("🔁 Force revalidate — %d cache strategy lama dihapus", n)
-
+        logger.info("🔁 Force revalidate — %d cache dihapus", n)
     auditor = ForensicAuditor()
     shutdown = {"flag": False}
-
     def _on_signal(signum, _frame):
-        logger.info("Signal %d — shutdown graceful dimulai...", signum)
-        shutdown["flag"] = True
-
+        logger.info("Signal %d — shutdown graceful...", signum); shutdown["flag"] = True
     try:
         signal.signal(signal.SIGINT, _on_signal)
         signal.signal(signal.SIGTERM, _on_signal)
-    except (ValueError, OSError):
-        logger.warning("Signal handler tidak bisa dipasang (bukan main thread)")
-
+    except (ValueError, OSError): pass
     cycle_sec = int(os.getenv("CYCLE_SECONDS", "60"))
     err_backoff = int(os.getenv("ERROR_BACKOFF_SEC", "30"))
     run_once = (args.once or args.live_once or args.validate_only
                 or os.getenv("RUN_ONCE", "false").lower() == "true")
-
     try:
         while not shutdown["flag"]:
             t0 = time.time()
@@ -2168,50 +1887,32 @@ def main() -> None:
                 try:
                     if auditor.entries:
                         db.save_audit(auditor.entries); auditor.entries.clear()
-                except sqlite3.Error:
-                    pass
-                if run_once:
-                    return
+                except sqlite3.Error: pass
+                if run_once: return
                 end_sleep = time.time() + err_backoff
                 while time.time() < end_sleep and not shutdown["flag"]:
                     time.sleep(min(1.0, max(0.0, end_sleep - time.time())))
                 continue
-
             if run_once:
-                logger.info("Single-cycle selesai — keluar")
-                return
-
+                logger.info("Single-cycle selesai — keluar"); return
             elapsed = time.time() - t0
             sleep_for = max(1.0, cycle_sec - elapsed)
-            logger.debug("Cycle %.1fs — tidur %.1fs", elapsed, sleep_for)
             end_sleep = time.time() + sleep_for
             while time.time() < end_sleep and not shutdown["flag"]:
                 time.sleep(min(1.0, max(0.0, end_sleep - time.time())))
-
     except KeyboardInterrupt:
         logger.info("KeyboardInterrupt")
-    except Exception:
-        logger.exception("Fatal error di main loop")
-        raise
     finally:
-        logger.info("Flushing audit...")
         try:
             if auditor.entries:
                 db.save_audit(auditor.entries); auditor.entries.clear()
-        except sqlite3.Error:
-            pass
-        try:
-            db.close()
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error: pass
+        try: db.close()
+        except sqlite3.Error: pass
         logger.info("Shutdown complete.")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        logger.info("Interrupted")
-    except Exception:
-        logger.exception("Fatal")
-        sys.exit(1)
+    try: main()
+    except KeyboardInterrupt: logger.info("Interrupted")
+    except Exception: logger.exception("Fatal"); sys.exit(1)
