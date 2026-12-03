@@ -103,7 +103,7 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "enable_news_blackout": _env_bool("ENABLE_NEWS_BLACKOUT", True),
     "force_revalidate": _env_bool("FORCE_REVALIDATE", False),
     "news_before_min": 30, "news_after_min": 45,
-    "max_bt_bars": 4000,
+    "max_bt_bars": 12000,
     "emit_signals": _env_bool("EMIT_SIGNALS", True),
     "max_sl_pct_of_price": _env_float("MAX_SL_PCT", 1.5),
     "min_tp1_rr": _env_float("MIN_TP1_RR", 0.5),
@@ -561,7 +561,7 @@ def check_news_at(ref_dt: datetime, currencies: Tuple[str, ...],
 
 def _yahoo(symbol: str, tf: str, timeout: float) -> Optional[pd.DataFrame]:
     m = {"M5": ("5m", "1mo"), "M15": ("15m", "60d"),
-         "H1": ("1h", "6mo"), "H4": ("1h", "1y")}
+         "H1": ("1h", "2y"), "H4": ("1h", "2y")}
     iv, rng = m[tf]
     data = None
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
@@ -1864,7 +1864,8 @@ def main():
     if args.force_revalidate:
         GLOBAL_CONFIG["force_revalidate"] = True
         n = db.delete_state_prefix("strat_")
-        logger.info("🔁 Force revalidate — %d cache dihapus", n)
+        n2 = db.delete_state_prefix("raw_")   # ← BARU: paksa fetch ulang OHLCV 2y
+        logger.info("🔁 Force revalidate — %d strategy + %d raw cache dihapus", n, n2)
     auditor = ForensicAuditor()
     shutdown = {"flag": False}
     def _on_signal(signum, _frame):
