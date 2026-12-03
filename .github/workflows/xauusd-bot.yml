@@ -1,39 +1,181 @@
-name: XAUUSD V7.0 — Triple-Edge Bot
+# =============================================================================
+# XAUUSD Signal Bot — GitHub Actions (Signal Only, No Execution)
+# =============================================================================
+# DESAIN:
+#   - Cron */10 = catch-up setiap ~10 menit (delay 10-30 menit ditoleransi).
+#   - Setiap run memproses SEMUA bar tertutup yang belum diproses (catch-up).
+#   - State (last_bar_ts, cooldown, validation cache) dipersist via cache+artifact.
+#   - Anti rate-limit: backoff di kode, cache OHLCV 12 jam, throttle Telegram.
+#   - Concurrency: satu job saja; job baru menunggu yang lama selesai.
+# =============================================================================
+name: XAUUSD Signal Bot
 
 on:
+  schedule:
+    # Setiap 10 menit. Hindari menit 0/15/30/45 (high load GitHub).
+    # Menit 2,12,22,32,42,52 → offset dari peak hour.
+    - cron: '2,12,22,32,42,52 * * * *'
   workflow_dispatch:
     inputs:
-      validate_only:
-        description: "Hanya validasi (tanpa emit signal)"
-        type: boolean
+      mode:
+        description: 'Run mode'
+        required: true
+        default: 'catchup'
+        type: choice
+        options: [catchup, once, validate-only]
+      force_revalidate:
+        description: 'Force revalidate strategies'
+        required: false
         default: false
+        type: boolean
+
+concurrency:
+  group: xauusd-signal-bot
+  cancel-in-progress: false   # job lama selesai dulu; job baru menunggu
 
 permissions:
   contents: read
 
+env:
+  # --- Runtime ---
+  TZ: UTC
+  CYCLE_SECONDS: "60"                 # tidak dipakai di mode --once, tapi aman
+  # --- Safety ---
+  EMIT_SIGNALS: "true"                # ganti ke "false" untuk audit-only
+  ENFORCE_OOS_GATE: "true"
+  ENABLE_NEWS_BLACKOUT: "true"
+  CLOSE_GUARD_MIN: "30"               # 30 menit sebelum tutup → skip
+  MAX_SL_PCT: "1.5"
+  MIN_TP1_RR: "0.5"
+  # --- Yahoo anti-block ---
+  HTTP_TIMEOUT_SEC: "15.0"
+  RAW_OHLCV_TTL_HOURS: "12"           # cache OHLCV 12 jam → hemat request
+
 jobs:
-  run-bot:
+  signal:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 10               # hard stop; catch-up tidak boleh >10 menit
+
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      # ----------------------------------------------------------------
+      # 1. Checkout
+      # ----------------------------------------------------------------
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
-          python-version: "3.11"
-          cache: "pip"
+          fetch-depth: 1
 
-      - name: Install deps
+      # ----------------------------------------------------------------
+      # 2. Setup Python
+      # ----------------------------------------------------------------
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
         run: |
-          pip install --upgrade pip
-          pip install "requests>=2.31.0" "pandas>=2.0.0" "numpy>=1.24.0" "matplotlib>=3.7.0"
+          python -m pip install --upgrade pip
+          pip install requests pandas numpy matplotlib
 
+      # ----------------------------------------------------------------
+      # 3. RESTORE STATE — cache primary, artifact fallback
+      # ----------------------------------------------------------------
+      - name: Restore state from cache
+        id: restore-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            state/trading_signals.db
+            state/trading_signals.db-wal
+            state/trading_signals.db-shm
+            state/last_bar.json
+          key: xauusd-state-${{ github.run_id }}
+          restore-keys: |
+            xauusd-state-
+
+      # Fallback: jika cache miss, coba artifact terakhir
+      - name: Restore state from artifact (fallback)
+        if: steps.restore-cache.outputs.cache-hit != 'true'
+        uses: dawidd6/action-download-artifact@v6
+        continue-on-error: true
+        with:
+          name: xauusd-state
+          path: state/
+          workflow: signal-bot.yml
+          if_no_artifact_found: ignore
+          search_artifacts: true
+
+      - name: Ensure state dir exists
+        run: mkdir -p state data
+
+      # ----------------------------------------------------------------
+      # 4. RUN BOT (mode catch-up)
+      # ----------------------------------------------------------------
       - name: Run bot
         env:
+          # Secrets
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          ACCOUNT_BALANCE_USD: "100"
-          RISK_PER_TRADE_PCT: "1.5"
-          ENFORCE_OOS_GATE: "true"
+          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ACCOUNT_BALANCE_USD: ${{ secrets.ACCOUNT_BALANCE_USD }}
+          # Paths
+          DB_PATH:   state/trading_signals.db
+          CHART_PATH: data/backtest_performance.png
+          DATA_DIR:  data
+          # Broker config (verifikasi sekali di repo Variables)
+          ACCOUNT_TYPE:        ${{ vars.ACCOUNT_TYPE || 'CENT' }}
+          TICK_VAL_XAUUSD:     ${{ vars.TICK_VAL_XAUUSD || '0.01' }}
+          CONTRACT_UNITS_XAUUSD: ${{ vars.CONTRACT_UNITS_XAUUSD || '1.0' }}
+          LEV_METALS:          ${{ vars.LEV_METALS || '200.0' }}
+          SPREAD_PTS_XAUUSD:   ${{ vars.SPREAD_PTS_XAUUSD || '42' }}
+          SLIPPAGE_PTS_XAUUSD: ${{ vars.SLIPPAGE_PTS_XAUUSD || '15' }}
         run: |
-          python xauusd_v7.py --once
+          MODE="${{ github.event.inputs.mode || 'catchup' }}"
+          FORCE="${{ github.event.inputs.force_revalidate || 'false' }}"
+          ARGS="--once"
+          if [ "$MODE" = "validate-only" ]; then ARGS="--validate-only"; fi
+          if [ "$FORCE" = "true" ]; then ARGS="$ARGS --force-revalidate"; fi
+          # --once = satu siklus catch-up; kode akan memproses semua bar tertutup
+          python -u xauusd_v7.py $ARGS
+
+      # ----------------------------------------------------------------
+      # 5. SAVE STATE — artifact (persistent 90 hari) + cache (cepat)
+      # ----------------------------------------------------------------
+      - name: Upload state artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xauusd-state
+          path: |
+            state/trading_signals.db
+            state/trading_signals.db-wal
+            state/trading_signals.db-shm
+            state/last_bar.json
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+
+      - name: Save state cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            state/trading_signals.db
+            state/trading_signals.db-wal
+            state/trading_signals.db-shm
+            state/last_bar.json
+          key: xauusd-state-${{ github.run_id }}
+
+      # ----------------------------------------------------------------
+      # 6. Upload chart (opsional, untuk audit visual)
+      # ----------------------------------------------------------------
+      - name: Upload chart
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xauusd-chart
+          path: data/backtest_performance.png
+          if-no-files-found: ignore
+          retention-days: 7
