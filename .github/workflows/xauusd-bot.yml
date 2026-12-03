@@ -78,7 +78,7 @@ jobs:
           TELEGRAM_CHAT_ID:     ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL:  ${{ secrets.DISCORD_WEBHOOK_URL }}
           ACCOUNT_TYPE:         ${{ vars.ACCOUNT_TYPE || 'CENT' }}
-          ACCOUNT_BALANCE_USD:  ${{ vars.ACCOUNT_BALANCE_USD || '28.24' }}
+          ACCOUNT_BALANCE_USD:  ${{ vars.ACCOUNT_BALANCE_USD || '100' }}
           RISK_PER_TRADE_PCT:   ${{ vars.RISK_PER_TRADE_PCT || '1.5' }}
           MAX_ACTUAL_RISK_PCT:  ${{ vars.MAX_ACTUAL_RISK_PCT || '3.0' }}
           ENFORCE_OOS_GATE:     ${{ vars.ENFORCE_OOS_GATE || 'true' }}
