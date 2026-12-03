@@ -1,24 +1,24 @@
 name: XAUUSD V7.0 — Triple-Edge Bot
 
 on:
-  # Jadwal: tiap 5 menit saat sesi London+NY (Senin–Jumat)
-  # Cron pakai UTC. 07:00–21:00 UTC = London+NY overlap.
   schedule:
-    - cron: "*/5 7-21 * * 1-5"     # weekday, sesi aktif
-    - cron: "*/15 22-23 * * 1-4"   # late NY session
-  # Manual trigger
+    - cron: "*/5 7-21 * * 1-5"     # weekday sesi aktif (London+NY)
+    - cron: "*/15 22-23 * * 1-4"   # late NY
   workflow_dispatch:
     inputs:
       validate_only:
         description: "Hanya validasi strategy (tanpa emit signal)"
         type: boolean
         default: false
-      debug:
-        description: "Debug logging"
+      force_revalidate:
+        description: "Force revalidate (abaikan cache strategy)"
+        type: boolean
+        default: false
+      reset_cache:
+        description: "Reset strategy cache sebelum run"
         type: boolean
         default: false
 
-# Cegah run bertumpuk kalau run sebelumnya belum selesai
 concurrency:
   group: xauusd-bot
   cancel-in-progress: false
@@ -35,24 +35,8 @@ jobs:
   run-bot:
     name: Run bot cycle
     runs-on: ubuntu-latest
-    timeout-minutes: 6
-      - name: Reset strategy cache (one-time)
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          DB_PATH: trading_signals.db
-        run: |
-          if [ -f trading_signals.db ]; then
-            python -c "
-import sqlite3, os
-db = os.getenv('DB_PATH', 'trading_signals.db')
-c = sqlite3.connect(db)
-n = c.execute(\"DELETE FROM bot_state WHERE key LIKE 'strat_%'\").rowcount
-c.commit(); c.close()
-print(f'✅ Reset {n} cache keys')
-"
-          else
-            echo "DB belum ada — tidak perlu reset"
-          fi
+    timeout-minutes: 10
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -66,7 +50,7 @@ print(f'✅ Reset {n} cache keys')
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests>=2.31.0 pandas>=2.0.0 numpy>=1.24.0 matplotlib>=3.7.0
+          pip install "requests>=2.31.0" "pandas>=2.0.0" "numpy>=1.24.0" "matplotlib>=3.7.0"
 
       - name: Restore bot state (DB + chart) from cache
         uses: actions/cache/restore@v4
@@ -80,17 +64,26 @@ print(f'✅ Reset {n} cache keys')
           restore-keys: |
             xauusd-state-${{ github.ref_name }}-
 
+      - name: Reset strategy cache (opsional)
+        if: ${{ inputs.reset_cache == true || inputs.force_revalidate == true }}
+        env:
+          DB_PATH: trading_signals.db
+        run: |
+          echo "🔁 Reset strategy cache"
+          python xauusd_v7.py --reset-strategy-cache || true
+
       - name: Run bot (single cycle)
         env:
           TELEGRAM_BOT_TOKEN:   ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID:     ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL:  ${{ secrets.DISCORD_WEBHOOK_URL }}
           ACCOUNT_TYPE:         ${{ vars.ACCOUNT_TYPE || 'CENT' }}
-          ACCOUNT_BALANCE_USD:  ${{ vars.ACCOUNT_BALANCE_USD || '100' }}
+          ACCOUNT_BALANCE_USD:  ${{ vars.ACCOUNT_BALANCE_USD || '28.24' }}
           RISK_PER_TRADE_PCT:   ${{ vars.RISK_PER_TRADE_PCT || '1.5' }}
           MAX_ACTUAL_RISK_PCT:  ${{ vars.MAX_ACTUAL_RISK_PCT || '3.0' }}
           ENFORCE_OOS_GATE:     ${{ vars.ENFORCE_OOS_GATE || 'true' }}
           ENABLE_NEWS_BLACKOUT: ${{ vars.ENABLE_NEWS_BLACKOUT || 'true' }}
+          FORCE_REVALIDATE:     ${{ inputs.force_revalidate == true && 'true' || 'false' }}
           DB_PATH:              trading_signals.db
           CHART_PATH:           backtest_performance.png
         run: |
@@ -98,8 +91,52 @@ print(f'✅ Reset {n} cache keys')
           if [ "${{ inputs.validate_only }}" = "true" ]; then
             ARGS="--validate-only"
           fi
+          if [ "${{ inputs.force_revalidate }}" = "true" ]; then
+            ARGS="$ARGS --force-revalidate"
+          fi
           echo "▶ python xauusd_v7.py $ARGS"
           python xauusd_v7.py $ARGS
+
+      - name: Show strategy validation summary
+        if: always()
+        env:
+          DB_PATH: trading_signals.db
+        run: |
+          if [ -f trading_signals.db ]; then
+            python - <<'PY'
+import sqlite3, json, os
+db = os.getenv("DB_PATH", "trading_signals.db")
+try:
+    c = sqlite3.connect(db)
+    rows = c.execute(
+        "SELECT key, value FROM bot_state WHERE key LIKE 'strat_%' "
+        "AND key NOT LIKE '%_ts' ORDER BY key"
+    ).fetchall()
+    if not rows:
+        print("⚠️  Tidak ada cache strategy.")
+    else:
+        print(f"📊 {len(rows)} strategy cache entries:\n")
+        for k, v in rows:
+            try:
+                d = json.loads(v)
+                icon = "✅" if d.get("healthy") else "❌"
+                ism, oos = d.get("is", {}), d.get("oos", {})
+                print(f"{icon} {k}")
+                print(f"   IS : {ism.get('trades',0)}t PF={ism.get('profit_factor',0):.2f}")
+                print(f"   OOS: {oos.get('trades',0)}t PF={oos.get('profit_factor',0):.2f} "
+                      f"E={oos.get('expectancy_r',0):+.3f}R")
+                if not d.get("healthy") and d.get("gate_reason"):
+                    print(f"   🚫 {d['gate_reason']}")
+                print()
+            except Exception as e:
+                print(f"{k}: parse error {e}")
+    c.close()
+except Exception as e:
+    print(f"DB error: {e}")
+PY
+          else
+            echo "DB belum ada — skip"
+          fi
 
       - name: Upload chart & DB as artifact
         if: always()
@@ -123,7 +160,7 @@ print(f'✅ Reset {n} cache keys')
             backtest_performance.png
           key: xauusd-state-${{ github.ref_name }}-${{ github.run_id }}
 
-      - name: Summary
+      - name: Job summary
         if: always()
         run: |
           {
@@ -134,12 +171,11 @@ print(f'✅ Reset {n} cache keys')
             echo "| Trigger | \`${{ github.event_name }}\` |"
             echo "| Branch | \`${{ github.ref_name }}\` |"
             echo "| Mode | \`${{ inputs.validate_only && 'validate-only' || 'once' }}\` |"
+            echo "| Force revalidate | \`${{ inputs.force_revalidate || false }}\` |"
+            echo "| Reset cache | \`${{ inputs.reset_cache || false }}\` |"
             echo "| Time (UTC) | \`$(date -u +'%Y-%m-%d %H:%M:%S')\` |"
             if [ -f trading_signals.db ]; then
               COUNT=$(sqlite3 trading_signals.db "SELECT COUNT(*) FROM signals;" 2>/dev/null || echo "?")
-              echo "| Total signals | \`$COUNT\` |"
-            fi
-            if [ -f backtest_performance.png ]; then
-              echo "| Chart | ✅ Tersedia (artifact) |"
+              echo "| Total signals di DB | \`$COUNT\` |"
             fi
           } >> $GITHUB_STEP_SUMMARY
