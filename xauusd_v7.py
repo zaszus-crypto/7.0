@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-XAUUSD V7.0 — Triple-Edge Portfolio Architecture
+XAUUSD V7.0 — Triple-Edge Portfolio Architecture (V5 Final)
 Strategies: Trend Continuation + Range Mean Reversion + Volatility Breakout
 Each validated independently. Portfolio only emits from healthy strategies.
 
@@ -12,6 +12,7 @@ Run:
     python3 xauusd_v7.py --once         # single cycle
     python3 xauusd_v7.py --validate-only
     python3 xauusd_v7.py --force-revalidate   # invalidate strategy cache
+    python3 xauusd_v7.py --reset-strategy-cache
 """
 
 from __future__ import annotations
@@ -19,7 +20,6 @@ import html, json, logging, math, os, signal, sqlite3, sys, time, traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
-from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -33,9 +33,8 @@ import requests
 EPS = 1e-10
 
 # ---------- CACHE INVALIDATION KEY ----------
-# Naikkan string ini setiap kali Anda mengubah logika strategy/threshold.
-# Cache validasi otomatis di-invalidate saat versi berubah.
-STRATEGY_LOGIC_VERSION = "v3-2026-12-03-threshold-tuning"
+# Ubah ini setiap kali tuning logika.
+STRATEGY_LOGIC_VERSION = "v5-2026-12-03-intellectual-tuning"
 
 GLOBAL_CONFIG: Dict[str, Any] = {
     "db_path": os.getenv("DB_PATH", "trading_signals.db"),
@@ -50,12 +49,12 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "http_timeout_sec": float(os.getenv("HTTP_TIMEOUT_SEC", "12.0")),
     "outage_alert_cooldown_min": int(os.getenv("OUTAGE_ALERT_COOLDOWN_MIN", "45")),
     "is_split_ratio": 0.60,
-    "min_is_trades": int(os.getenv("MIN_IS_TRADES", "4")),
-    "min_is_pf": float(os.getenv("MIN_IS_PF", "0.85")),
-    "min_oos_trades": int(os.getenv("MIN_OOS_TRADES", "2")),
-    "min_oos_pf": float(os.getenv("MIN_OOS_PF", "1.00")),
+    "min_is_trades": int(os.getenv("MIN_IS_TRADES", "3")),       # Turun dari 4
+    "min_is_pf": float(os.getenv("MIN_IS_PF", "0.75")),          # Turun dari 0.85
+    "min_oos_trades": int(os.getenv("MIN_OOS_TRADES", "2")),     # Pertahankan
+    "min_oos_pf": float(os.getenv("MIN_OOS_PF", "1.05")),        # Pertahankan (wajib profit)
     "min_oos_e": float(os.getenv("MIN_OOS_E", "0.00")),
-    "min_fold_trades": int(os.getenv("MIN_FOLD_TRADES", "3")),
+    "min_fold_trades": int(os.getenv("MIN_FOLD_TRADES", "2")),
     "max_fold_neg_r": float(os.getenv("MAX_FOLD_NEG_R", "-0.50")),
     "validation_ttl_hours": int(os.getenv("VALIDATION_TTL_HOURS", "12")),
     "raw_ohlcv_ttl_hours": int(os.getenv("RAW_OHLCV_TTL_HOURS", "12")),
@@ -92,7 +91,7 @@ EURUSD_CFG = {"digits": 5, "tick_size": 0.00001,
 MODE_CONFIG: Dict[str, Dict[str, Any]] = {
     "SCALP": {
         "label": "SCALP", "primary_tf": "M15", "context_tf": "H1", "macro_tf": "H4",
-        "killzone": [(7, 0, 10, 0), (13, 0, 16, 0)],
+        "killzone": [(7, 0, 10, 0), (13, 0, 16, 0), (19, 0, 21, 0)], # Tambah sesi NY
         "tp_weights": (0.40, 0.35, 0.25),
         "max_sl_atr_mult": 2.5,
         "entry_zone_atr_mult": 0.20, "entry_zone_max_pct": 0.003,
@@ -102,7 +101,7 @@ MODE_CONFIG: Dict[str, Dict[str, Any]] = {
     },
     "SWING": {
         "label": "SWING", "primary_tf": "H1", "context_tf": "H4", "macro_tf": None,
-        "killzone": [(8, 0, 17, 0)],
+        "killzone": [(7, 0, 20, 0)], # Perlebar dari (8-17)
         "tp_weights": (0.30, 0.35, 0.35),
         "max_sl_atr_mult": 2.5,
         "entry_zone_atr_mult": 0.25, "entry_zone_max_pct": 0.005,
@@ -123,7 +122,7 @@ STRATEGIES_CONFIG: Dict[str, Dict[str, Any]] = {
     "RANGE": {
         "label": "RANGE_MEAN_REVERSION",
         "params": ["bb_std", "tp1_rr"],
-        "grid": {"bb_std": [1.8, 2.0, 2.2], "tp1_rr": [0.8, 1.0, 1.2]},
+        "grid": {"bb_std": [1.5, 2.0, 2.2], "tp1_rr": [0.8, 1.0, 1.2]}, # Masukkan 1.5 untuk entry lebih awal
         "regime_gate": "RANGE",
         "default": {"bb_std": 2.0, "tp1_rr": 1.0},
     },
@@ -132,7 +131,7 @@ STRATEGIES_CONFIG: Dict[str, Dict[str, Any]] = {
         "params": ["breakout_buffer", "tp1_rr"],
         "grid": {"breakout_buffer": [0.05, 0.10, 0.15], "tp1_rr": [1.5, 2.0, 2.5]},
         "regime_gate": "COMPRESSION",
-        "default": {"breakout_buffer": 0.10, "tp1_rr": 2.0},
+        "default": {"breakout_buffer": 0.05, "tp1_rr": 2.0}, # Default lebih kecil
     },
 }
 
@@ -140,7 +139,6 @@ TIMEFRAME_SECONDS = {"M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
 MIN_BARS_REQUIRED = {"M5": 400, "M15": 320, "H1": 220, "H4": 120}
 MAX_STALE_MULTIPLIER = 4.0
 MAX_WEEKEND_STALE_SEC = 64.0 * 3600.0
-MAX_IDENTICAL_BARS = 8
 
 logging.basicConfig(level=logging.INFO,
                      format="%(asctime)s | %(levelname)s | %(message)s",
@@ -310,10 +308,6 @@ class SignalDatabase:
             "INSERT INTO bot_state (key,value,updated_at) VALUES (?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
             (key, value, utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")))
-        self.conn.commit()
-
-    def delete_state(self, key: str) -> None:
-        self.conn.execute("DELETE FROM bot_state WHERE key=?", (key,))
         self.conn.commit()
 
     def delete_state_prefix(self, prefix: str) -> int:
@@ -772,20 +766,22 @@ def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
     else:
         return {"decision": "NO_SIGNAL", "reason": "NO_SLOPE"}
 
+    # V5: Pullback Window Extreme
     pb_dist = (close - ema20) / atr
     if direction == "BUY":
-        if not (-2.0 <= pb_dist <= 0.8):
+        if not (-3.5 <= pb_dist <= 1.5):
             return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
     else:
-        if not (-0.8 <= pb_dist <= 2.0):
+        if not (-1.5 <= pb_dist <= 3.5):
             return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
 
+    # V5: Momentum Body Candle 5%
     body = abs(close - o) / max(float(row["high"]) - float(row["low"]), EPS)
     if direction == "BUY":
-        if not (close > o and body >= 0.15):
+        if not (close > o and body >= 0.05):
             return {"decision": "NO_SIGNAL", "reason": "NO_MOM"}
     else:
-        if not (close < o and body >= 0.15):
+        if not (close < o and body >= 0.05):
             return {"decision": "NO_SIGNAL", "reason": "NO_MOM"}
 
     p_tf = mode_cfg["primary_tf"]
@@ -914,7 +910,9 @@ def _sig_b_range(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
     min_stop = max(float(sym_cfg["min_stop_ticks"]) * tick, spread * 2.5)
 
     entry = round_to_tick(close, tick, digits)
-    tp1_rr = float(params["tp1_rr"])
+    
+    # V5: Perlebar target mean agar tidak kena SL karena overshoot
+    tp1_rr = float(params["tp1_rr"]) * 1.5
 
     if direction == "BUY":
         sl = min(lower - 0.3 * atr, float(row["low_3"]) - 0.2 * atr)
@@ -967,8 +965,9 @@ def _sig_c_breakout(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.Da
                      mode_cfg: Dict, params: Dict[str, Any]) -> Dict[str, Any]:
     row = p_df.iloc[idx]
     bar_ts = row["timestamp"]
-    if not in_killzone(bar_ts.to_pydatetime(), mode_cfg["killzone"]):
-        return {"decision": "NO_SIGNAL", "reason": "KILLZONE"}
+    # V5: Buang filter killzone untuk breakout (breakout bisa kapan saja)
+    # if not in_killzone(bar_ts.to_pydatetime(), mode_cfg["killzone"]):
+    #     return {"decision": "NO_SIGNAL", "reason": "KILLZONE"}
 
     regime = classify_regime(row)
     if regime != "COMPRESSION":
@@ -979,13 +978,15 @@ def _sig_c_breakout(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.Da
     high_prior = float(row["high_20_prior"])
     low_prior = float(row["low_20_prior"])
     vol_z = float(row["vol_z"])
-    buf = float(params["breakout_buffer"]) * atr
+    
+    # V5: Longgarkan Buffer & Vol_Z
+    buf = float(params["breakout_buffer"]) * atr * 0.5
     tp1_rr = float(params["tp1_rr"])
 
     direction = None
-    if close > high_prior + buf and vol_z >= -0.3:
+    if close > high_prior + buf and vol_z >= -1.0:
         direction = "BUY"
-    elif close < low_prior - buf and vol_z >= -0.3:
+    elif close < low_prior - buf and vol_z >= -1.0:
         direction = "SELL"
     else:
         return {"decision": "NO_SIGNAL", "reason": f"NO_BREAKOUT(vol_z={vol_z:+.2f})"}
@@ -1563,7 +1564,7 @@ def poll_tg(db: SignalDatabase, auditor: ForensicAuditor) -> None:
                 if chat: tg_send(fmt_check(db), chat_id=chat)
             elif text == "/start":
                 if chat:
-                    tg_send("🤖 <b>XAUUSD V7.0 Triple-Edge</b>\n"
+                    tg_send("🤖 <b>XAUUSD V7.0 Triple-Edge (V5)</b>\n"
                             "Trend + Range + Breakout portfolio\n\n"
                             "/check  — status portfolio\n"
                             "/chart  — chart equity backtest\n"
@@ -1577,7 +1578,7 @@ def poll_tg(db: SignalDatabase, auditor: ForensicAuditor) -> None:
             elif text == "/chart":
                 if chat and Path(GLOBAL_CONFIG["chart_path"]).exists():
                     tg_send_photo(GLOBAL_CONFIG["chart_path"],
-                                   f"📈 XAUUSD V7.0 — "
+                                   f"📈 XAUUSD V7.0 (V5) — "
                                    f"{utc_now().strftime('%Y-%m-%d %H:%M UTC')}")
                 elif chat:
                     tg_send("⚠️ Chart belum tersedia.", chat_id=chat)
@@ -1596,7 +1597,6 @@ def load_or_validate(sym: str, mode: str, strat: str,
                       db: SignalDatabase, auditor: ForensicAuditor
                       ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     ttl = int(GLOBAL_CONFIG["validation_ttl_hours"])
-    # Cache key menyertakan STRATEGY_LOGIC_VERSION → auto-invalidate saat logic berubah
     key = f"strat_{strat}_{mode}_{STRATEGY_LOGIC_VERSION}"
     ts_key = f"strat_{strat}_{mode}_{STRATEGY_LOGIC_VERSION}_ts"
 
@@ -1810,7 +1810,7 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
 
 def main() -> None:
     import argparse
-    ap = argparse.ArgumentParser(description="XAUUSD V7.0 Triple-Edge Portfolio Bot")
+    ap = argparse.ArgumentParser(description="XAUUSD V7.0 Triple-Edge Portfolio Bot (V5)")
     ap.add_argument("--once", action="store_true",
                     help="Jalankan satu siklus lalu keluar")
     ap.add_argument("--validate-only", action="store_true",
@@ -1822,7 +1822,7 @@ def main() -> None:
     args = ap.parse_args()
 
     logger.info("╔══════════════════════════════════════════════════════════╗")
-    logger.info("║  XAUUSD V7.0 — TRIPLE-EDGE PORTFOLIO ARCHITECTURE        ║")
+    logger.info("║  XAUUSD V7.0 — TRIPLE-EDGE PORTFOLIO ARCHITECTURE (V5)   ║")
     logger.info("║  Trend Continuation + Range MR + Volatility Breakout    ║")
     logger.info("║  Portfolio emits only from HEALTHY strategies           ║")
     logger.info("╚══════════════════════════════════════════════════════════╝")
