@@ -11,6 +11,7 @@ Run:
     python3 xauusd_v7.py                # loop continuous
     python3 xauusd_v7.py --once         # single cycle
     python3 xauusd_v7.py --validate-only
+    python3 xauusd_v7.py --force-revalidate   # invalidate strategy cache
 """
 
 from __future__ import annotations
@@ -30,6 +31,11 @@ import pandas as pd
 import requests
 
 EPS = 1e-10
+
+# ---------- CACHE INVALIDATION KEY ----------
+# Naikkan string ini setiap kali Anda mengubah logika strategy/threshold.
+# Cache validasi otomatis di-invalidate saat versi berubah.
+STRATEGY_LOGIC_VERSION = "v3-2026-12-03-threshold-tuning"
 
 GLOBAL_CONFIG: Dict[str, Any] = {
     "db_path": os.getenv("DB_PATH", "trading_signals.db"),
@@ -56,6 +62,7 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "eurusd_ttl_hours": int(os.getenv("EURUSD_CACHE_TTL_HOURS", "4")),
     "enforce_oos_gate": os.getenv("ENFORCE_OOS_GATE", "true").lower() == "true",
     "enable_news_blackout": os.getenv("ENABLE_NEWS_BLACKOUT", "true").lower() == "true",
+    "force_revalidate": os.getenv("FORCE_REVALIDATE", "false").lower() == "true",
     "news_before_min": 30, "news_after_min": 45,
     "max_bt_bars": 4000,
 }
@@ -304,6 +311,15 @@ class SignalDatabase:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
             (key, value, utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")))
         self.conn.commit()
+
+    def delete_state(self, key: str) -> None:
+        self.conn.execute("DELETE FROM bot_state WHERE key=?", (key,))
+        self.conn.commit()
+
+    def delete_state_prefix(self, prefix: str) -> int:
+        cur = self.conn.execute("DELETE FROM bot_state WHERE key LIKE ?", (f"{prefix}%",))
+        self.conn.commit()
+        return cur.rowcount
 
     def count_today(self) -> int:
         r = self.conn.execute("SELECT COUNT(*) AS c FROM signals WHERE created_at LIKE ?",
@@ -674,22 +690,17 @@ def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
 
 
 def classify_regime(row: pd.Series) -> str:
-    """Returns: TREND, RANGE, COMPRESSION, or NONE.
-    Tuned for broader coverage on XAUUSD M15/H1."""
+    """Returns: TREND, RANGE, COMPRESSION, or NONE."""
     adx = float(row["adx14"])
     er = float(row["er20"])
     atr_rank = float(row["atr_rank"])
     bb_width_rank = float(row.get("bb_width_rank", 0.5))
     range_7_rank = float(row.get("range_7_rank", 0.5))
 
-    # COMPRESSION: low volatility + narrow range (NR7 removed for wider coverage)
-    if (atr_rank <= 0.45 and bb_width_rank <= 0.45
-            and range_7_rank <= 0.45):
+    if (atr_rank <= 0.45 and bb_width_rank <= 0.45 and range_7_rank <= 0.45):
         return "COMPRESSION"
-    # TREND: moderate ADX + ER
     if adx >= 20.0 and er >= 0.25:
         return "TREND"
-    # RANGE: low ADX + low ER + narrow-ish BB
     if adx <= 22.0 and er <= 0.30 and bb_width_rank <= 0.75:
         return "RANGE"
     return "NONE"
@@ -761,7 +772,6 @@ def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
     else:
         return {"decision": "NO_SIGNAL", "reason": "NO_SLOPE"}
 
-    # Wider pullback window for higher fill rate
     pb_dist = (close - ema20) / atr
     if direction == "BUY":
         if not (-2.0 <= pb_dist <= 0.8):
@@ -770,7 +780,6 @@ def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
         if not (-0.8 <= pb_dist <= 2.0):
             return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
 
-    # Relaxed momentum candle threshold (15% body)
     body = abs(close - o) / max(float(row["high"]) - float(row["low"]), EPS)
     if direction == "BUY":
         if not (close > o and body >= 0.15):
@@ -973,7 +982,6 @@ def _sig_c_breakout(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.Da
     buf = float(params["breakout_buffer"]) * atr
     tp1_rr = float(params["tp1_rr"])
 
-    # Relaxed vol_z threshold for wider breakout coverage
     direction = None
     if close > high_prior + buf and vol_z >= -0.3:
         direction = "BUY"
@@ -1503,7 +1511,7 @@ def fmt_check(db: SignalDatabase) -> str:
     any_v = False
     for strat_key in ["TREND", "RANGE", "BREAKOUT"]:
         for mode in MODE_CONFIG:
-            vj = db.get_state(f"strat_{strat_key}_{mode}")
+            vj = db.get_state(f"strat_{strat_key}_{mode}_{STRATEGY_LOGIC_VERSION}")
             if not vj: continue
             try:
                 v = json.loads(vj)
@@ -1573,6 +1581,10 @@ def poll_tg(db: SignalDatabase, auditor: ForensicAuditor) -> None:
                                    f"{utc_now().strftime('%Y-%m-%d %H:%M UTC')}")
                 elif chat:
                     tg_send("⚠️ Chart belum tersedia.", chat_id=chat)
+            elif text == "/reset":
+                n = db.delete_state_prefix("strat_")
+                tg_send(f"♻️ Cache strategi di-reset ({n} key). "
+                        f"Validasi ulang pada cycle berikutnya.", chat_id=chat)
         except Exception as exc:
             logger.exception("poll_tg handler: %s", exc)
         if uid > 0: db.set_state("tg_id", str(uid))
@@ -1584,16 +1596,21 @@ def load_or_validate(sym: str, mode: str, strat: str,
                       db: SignalDatabase, auditor: ForensicAuditor
                       ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     ttl = int(GLOBAL_CONFIG["validation_ttl_hours"])
-    key = f"strat_{strat}_{mode}"
-    ts_key = f"strat_{strat}_{mode}_ts"
+    # Cache key menyertakan STRATEGY_LOGIC_VERSION → auto-invalidate saat logic berubah
+    key = f"strat_{strat}_{mode}_{STRATEGY_LOGIC_VERSION}"
+    ts_key = f"strat_{strat}_{mode}_{STRATEGY_LOGIC_VERSION}_ts"
 
-    cts = db.get_state(ts_key); cj = db.get_state(key)
-    if cts and cj:
-        try:
-            if (utc_now() - datetime.fromisoformat(cts.replace("Z", "+00:00"))
-                ).total_seconds() / 3600.0 < ttl:
-                return json.loads(cj), None
-        except (ValueError, json.JSONDecodeError): pass
+    force = GLOBAL_CONFIG["force_revalidate"]
+    if not force:
+        cts = db.get_state(ts_key); cj = db.get_state(key)
+        if cts and cj:
+            try:
+                if (utc_now() - datetime.fromisoformat(cts.replace("Z", "+00:00"))
+                    ).total_seconds() / 3600.0 < ttl:
+                    return json.loads(cj), None
+            except (ValueError, json.JSONDecodeError): pass
+    else:
+        logger.info("FORCE_REVALIDATE: skip cache for %s/%s/%s", sym, mode, strat)
 
     try:
         live = optimize_strategy(strat, v_p, v_c, v_m, eur, sym_cfg, mode_cfg,
@@ -1613,7 +1630,8 @@ def load_or_validate(sym: str, mode: str, strat: str,
                       if k not in ("equity_curve", "_obj")},
                "oos": {k: v for k, v in live["oos"].items() if k != "equity_curve"},
                "healthy": bool(live["healthy"]),
-               "gate_reason": live["gate_reason"]}
+               "gate_reason": live["gate_reason"],
+               "version": STRATEGY_LOGIC_VERSION}
     try:
         db.set_state(key, json.dumps(summary, default=str))
         db.set_state(ts_key, utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"))
@@ -1744,7 +1762,7 @@ def _needed_tfs() -> List[str]:
 
 def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
     start = time.time()
-    logger.info("=== CYCLE START ===")
+    logger.info("=== CYCLE START === (strategy_logic_version=%s)", STRATEGY_LOGIC_VERSION)
     events = fetch_news(db, auditor)
     try: poll_tg(db, auditor)
     except Exception as exc: logger.exception("poll: %s", exc)
@@ -1797,6 +1815,10 @@ def main() -> None:
                     help="Jalankan satu siklus lalu keluar")
     ap.add_argument("--validate-only", action="store_true",
                     help="Hanya validasi strategy (tanpa emit signal)")
+    ap.add_argument("--force-revalidate", action="store_true",
+                    help="Abaikan cache validasi (paksa hitung ulang strategy params)")
+    ap.add_argument("--reset-strategy-cache", action="store_true",
+                    help="Hapus semua cache validasi strategy di DB lalu keluar")
     args = ap.parse_args()
 
     logger.info("╔══════════════════════════════════════════════════════════╗")
@@ -1813,6 +1835,9 @@ def main() -> None:
     logger.info("News    : %s | OOS gate: %s",
                 GLOBAL_CONFIG["enable_news_blackout"],
                 GLOBAL_CONFIG["enforce_oos_gate"])
+    logger.info("StrategyLogicVersion: %s | FORCE_REVALIDATE: %s",
+                STRATEGY_LOGIC_VERSION,
+                args.force_revalidate or GLOBAL_CONFIG["force_revalidate"])
 
     if not os.getenv("TELEGRAM_BOT_TOKEN") and not os.getenv("DISCORD_WEBHOOK_URL"):
         logger.warning("⚠️  Tidak ada channel notifikasi — signal hanya masuk DB")
@@ -1822,6 +1847,17 @@ def main() -> None:
     except sqlite3.Error as exc:
         logger.critical("DB init failed: %s", exc)
         sys.exit(1)
+
+    if args.reset_strategy_cache:
+        n = db.delete_state_prefix("strat_")
+        logger.info("✅ Strategy cache reset: %d keys dihapus", n)
+        db.close()
+        return
+
+    if args.force_revalidate:
+        GLOBAL_CONFIG["force_revalidate"] = True
+        n = db.delete_state_prefix("strat_")
+        logger.info("🔁 Force revalidate aktif — %d cache strategy lama dihapus", n)
 
     auditor = ForensicAuditor()
     shutdown = {"flag": False}
