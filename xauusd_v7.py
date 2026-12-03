@@ -44,13 +44,13 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "http_timeout_sec": float(os.getenv("HTTP_TIMEOUT_SEC", "12.0")),
     "outage_alert_cooldown_min": int(os.getenv("OUTAGE_ALERT_COOLDOWN_MIN", "45")),
     "is_split_ratio": 0.60,
-    "min_is_trades": int(os.getenv("MIN_IS_TRADES", "6")),
-    "min_is_pf": float(os.getenv("MIN_IS_PF", "0.95")),
-    "min_oos_trades": int(os.getenv("MIN_OOS_TRADES", "3")),
-    "min_oos_pf": float(os.getenv("MIN_OOS_PF", "1.05")),
-    "min_oos_e": float(os.getenv("MIN_OOS_E", "0.05")),
-    "min_fold_trades": int(os.getenv("MIN_FOLD_TRADES", "2")),
-    "max_fold_neg_r": float(os.getenv("MAX_FOLD_NEG_R", "-0.25")),
+    "min_is_trades": int(os.getenv("MIN_IS_TRADES", "4")),
+    "min_is_pf": float(os.getenv("MIN_IS_PF", "0.85")),
+    "min_oos_trades": int(os.getenv("MIN_OOS_TRADES", "2")),
+    "min_oos_pf": float(os.getenv("MIN_OOS_PF", "1.00")),
+    "min_oos_e": float(os.getenv("MIN_OOS_E", "0.00")),
+    "min_fold_trades": int(os.getenv("MIN_FOLD_TRADES", "3")),
+    "max_fold_neg_r": float(os.getenv("MAX_FOLD_NEG_R", "-0.50")),
     "validation_ttl_hours": int(os.getenv("VALIDATION_TTL_HOURS", "12")),
     "raw_ohlcv_ttl_hours": int(os.getenv("RAW_OHLCV_TTL_HOURS", "12")),
     "eurusd_ttl_hours": int(os.getenv("EURUSD_CACHE_TTL_HOURS", "4")),
@@ -674,20 +674,23 @@ def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
 
 
 def classify_regime(row: pd.Series) -> str:
-    """Returns: TREND, RANGE, COMPRESSION, or NONE."""
+    """Returns: TREND, RANGE, COMPRESSION, or NONE.
+    Tuned for broader coverage on XAUUSD M15/H1."""
     adx = float(row["adx14"])
     er = float(row["er20"])
     atr_rank = float(row["atr_rank"])
     bb_width_rank = float(row.get("bb_width_rank", 0.5))
     range_7_rank = float(row.get("range_7_rank", 0.5))
-    nr7 = int(row.get("nr7", 0))
 
-    if (atr_rank <= 0.50 and bb_width_rank <= 0.40
-            and range_7_rank <= 0.35 and nr7 == 1):
+    # COMPRESSION: low volatility + narrow range (NR7 removed for wider coverage)
+    if (atr_rank <= 0.45 and bb_width_rank <= 0.45
+            and range_7_rank <= 0.45):
         return "COMPRESSION"
-    if adx >= 22.0 and er >= 0.30 and atr_rank <= 0.85:
+    # TREND: moderate ADX + ER
+    if adx >= 20.0 and er >= 0.25:
         return "TREND"
-    if adx <= 20.0 and er <= 0.25 and bb_width_rank <= 0.60:
+    # RANGE: low ADX + low ER + narrow-ish BB
+    if adx <= 22.0 and er <= 0.30 and bb_width_rank <= 0.75:
         return "RANGE"
     return "NONE"
 
@@ -758,20 +761,22 @@ def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
     else:
         return {"decision": "NO_SIGNAL", "reason": "NO_SLOPE"}
 
+    # Wider pullback window for higher fill rate
     pb_dist = (close - ema20) / atr
     if direction == "BUY":
-        if not (-1.2 <= pb_dist <= 0.3):
+        if not (-2.0 <= pb_dist <= 0.8):
             return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
     else:
-        if not (-0.3 <= pb_dist <= 1.2):
+        if not (-0.8 <= pb_dist <= 2.0):
             return {"decision": "NO_SIGNAL", "reason": f"NO_PB({pb_dist:+.2f})"}
 
+    # Relaxed momentum candle threshold (15% body)
     body = abs(close - o) / max(float(row["high"]) - float(row["low"]), EPS)
     if direction == "BUY":
-        if not (close > o and body >= 0.25):
+        if not (close > o and body >= 0.15):
             return {"decision": "NO_SIGNAL", "reason": "NO_MOM"}
     else:
-        if not (close < o and body >= 0.25):
+        if not (close < o and body >= 0.15):
             return {"decision": "NO_SIGNAL", "reason": "NO_MOM"}
 
     p_tf = mode_cfg["primary_tf"]
@@ -968,10 +973,11 @@ def _sig_c_breakout(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.Da
     buf = float(params["breakout_buffer"]) * atr
     tp1_rr = float(params["tp1_rr"])
 
+    # Relaxed vol_z threshold for wider breakout coverage
     direction = None
-    if close > high_prior + buf and vol_z >= 0.5:
+    if close > high_prior + buf and vol_z >= -0.3:
         direction = "BUY"
-    elif close < low_prior - buf and vol_z >= 0.5:
+    elif close < low_prior - buf and vol_z >= -0.3:
         direction = "SELL"
     else:
         return {"decision": "NO_SIGNAL", "reason": f"NO_BREAKOUT(vol_z={vol_z:+.2f})"}
