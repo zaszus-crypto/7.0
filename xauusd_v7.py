@@ -11,12 +11,6 @@ Run:
     python3 xauusd_v7.py                # loop continuous
     python3 xauusd_v7.py --once         # single cycle
     python3 xauusd_v7.py --validate-only
-
-Env:
-    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, DISCORD_WEBHOOK_URL
-    ACCOUNT_BALANCE_USD, RISK_PER_TRADE_PCT, ACCOUNT_TYPE, DB_PATH,
-    CHART_PATH, DATA_DIR, CYCLE_SECONDS, RUN_ONCE, ENFORCE_OOS_GATE,
-    ENABLE_NEWS_BLACKOUT, HTTP_TIMEOUT_SEC, etc.
 """
 
 from __future__ import annotations
@@ -840,7 +834,7 @@ def _sig_a_trend(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
         GLOBAL_CONFIG["risk_per_trade_pct"])
     if not ok_risk: return {"decision": "NO_SIGNAL", "reason": rr}
 
-    return {"decision": direction, "strategy": "TREND",
+    return {"decision": direction, "direction": direction, "strategy": "TREND",
             "entry": entry, "entry_min": round_to_tick(entry - zone, tick, digits),
             "entry_max": round_to_tick(entry + zone, tick, digits),
             "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
@@ -942,7 +936,7 @@ def _sig_b_range(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.DataF
     if not ok_risk: return {"decision": "NO_SIGNAL", "reason": rr}
 
     eur_bias = _eur_bias(eur_df, bar_ts)
-    return {"decision": direction, "strategy": "RANGE",
+    return {"decision": direction, "direction": direction, "strategy": "RANGE",
             "entry": entry, "entry_min": round_to_tick(entry - zone, tick, digits),
             "entry_max": round_to_tick(entry + zone, tick, digits),
             "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
@@ -1029,7 +1023,7 @@ def _sig_c_breakout(p_df: pd.DataFrame, c_df: pd.DataFrame, m_df: Optional[pd.Da
         GLOBAL_CONFIG["risk_per_trade_pct"])
     if not ok_risk: return {"decision": "NO_SIGNAL", "reason": rr}
 
-    return {"decision": direction, "strategy": "BREAKOUT",
+    return {"decision": direction, "direction": direction, "strategy": "BREAKOUT",
             "entry": entry, "entry_min": round_to_tick(entry - zone, tick, digits),
             "entry_max": round_to_tick(entry + zone, tick, digits),
             "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
@@ -1343,7 +1337,7 @@ def render_chart(results: List[Dict[str, Any]], path: str) -> None:
         ax.axvline(sx, color="#f0883e", ls="--", lw=1.0, alpha=0.85)
         ax.axhline(1.0, color="#8b949e", ls=":", lw=0.9, alpha=0.6)
         oos, i_s = r["oos"], r["is"]
-        gate = "✅" if r["healthy"] else "❌"
+        gate = "[OK]" if r["healthy"] else "[--]"
         ax.set_title(f"{gate} {r['strategy']} | {r['mode']} — "
                      f"IS PF:{i_s['profit_factor']:.2f}({i_s['trades']}t) "
                      f"OOS PF:{oos['profit_factor']:.2f} E:{oos['expectancy_r']:+.2f}R({oos['trades']}t)",
