@@ -5,7 +5,7 @@ XAUUSD V7.0 — Triple-Edge Portfolio Bot (V5.2.1 CATCHUP-HARDENED)
 Signal-only bot untuk GitHub Actions. Robust terhadap env var kosong.
 """
 from __future__ import annotations
-import html, json, logging, math, os, random, signal, sqlite3, sys, time
+import fcntl, html, json, logging, math, os, random, signal, sqlite3, sys, time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
@@ -71,7 +71,7 @@ def _env_bool(key: str, default: bool) -> bool:
 
 
 EPS = 1e-10
-STRATEGY_LOGIC_VERSION = "v5.2.1-catchup-hardened"
+STRATEGY_LOGIC_VERSION = "v5.2.2-hardened"
 
 GLOBAL_CONFIG: Dict[str, Any] = {
     "db_path": _env_str("DB_PATH", "trading_signals.db"),
@@ -86,11 +86,11 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "http_timeout_sec": _env_float("HTTP_TIMEOUT_SEC", 15.0),
     "outage_alert_cooldown_min": _env_int("OUTAGE_ALERT_COOLDOWN_MIN", 45),
     "is_split_ratio": 0.60,
-    "min_is_trades": _env_int("MIN_IS_TRADES", 10),
-    "min_is_pf": _env_float("MIN_IS_PF", 1.10),
+    "min_is_trades": _env_int("MIN_IS_TRADES", 20),
+    "min_is_pf": _env_float("MIN_IS_PF", 1.20),
     "min_is_e": _env_float("MIN_IS_E", 0.05),
-    "min_oos_trades": _env_int("MIN_OOS_TRADES", 6),
-    "min_oos_pf": _env_float("MIN_OOS_PF", 1.15),
+    "min_oos_trades": _env_int("MIN_OOS_TRADES", 12),
+    "min_oos_pf": _env_float("MIN_OOS_PF", 1.25),
     "min_oos_e": _env_float("MIN_OOS_E", 0.05),
     "min_fold_trades": _env_int("MIN_FOLD_TRADES", 3),
     "min_fold_e": _env_float("MIN_FOLD_E", 0.00),
@@ -113,6 +113,7 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "max_catchup_hours": _env_int("MAX_CATCHUP_HOURS", 24),
     "stale_signal_warn_min": _env_int("STALE_SIGNAL_WARN_MIN", 60),
     "telegram_throttle_sec": _env_float("TELEGRAM_THROTTLE_SEC", 1.0),
+    "telegram_allowed_chats": _env_str("TELEGRAM_ALLOWED_CHATS", ""),
 }
 
 _IS_CENT = GLOBAL_CONFIG["account_type"] == "CENT"
@@ -233,12 +234,15 @@ def is_market_open(market_type: str, now_dt: Optional[datetime] = None) -> Tuple
 def is_near_close(market_type: str, now_dt: Optional[datetime] = None,
                    guard_min: int = 60) -> Tuple[bool, str]:
     dt = now_dt or utc_now()
-    wd, hm = dt.weekday(), (dt.hour * 60 + dt.minute)
+    wd, hm = dt.weekday(), dt.hour * 60 + dt.minute
     if market_type == "CRYPTO_24_7":
         return False, "OK"
+    daily_close_min = 21 * 60 + 55
+    if wd in (0, 1, 2, 3) and 0 <= (daily_close_min - hm) <= guard_min:
+        return True, f"PRE_DAILY_CLOSE({daily_close_min - hm}m)"
     friday_close_min = 21 * 60 + 55
     if wd == 4 and 0 <= (friday_close_min - hm) <= guard_min:
-        return True, f"PRE_CLOSE({friday_close_min - hm}m)"
+        return True, f"PRE_WEEKLY_CLOSE({friday_close_min - hm}m)"
     return False, "OK"
 
 
@@ -265,14 +269,15 @@ def format_price(price: float, digits: int) -> str:
 
 
 def quantize_lot(raw_lot: float, lot_min: float, lot_step: float, lot_max: float) -> float:
-    if not math.isfinite(raw_lot) or raw_lot <= 0:
+    if not math.isfinite(raw_lot) or raw_lot <= 0 or lot_step <= 0:
         return 0.0
     d_lot = Decimal(str(raw_lot)); d_step = Decimal(str(lot_step))
+    d_min = Decimal(str(lot_min)); d_max = Decimal(str(lot_max))
     steps = (d_lot / d_step).to_integral_value(rounding=ROUND_DOWN)
-    if steps * d_step < Decimal(str(lot_min)):
+    if steps <= 0 or steps * d_step < d_min:
         return 0.0
-    clamped = min(lot_max, float(steps * d_step))
-    return float(Decimal(str(clamped)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    clamped = min(d_max, steps * d_step)
+    return float(clamped.quantize(d_step, rounding=ROUND_DOWN))
 
 
 def compute_discrete_tp_weights(lot: float, ideal: Tuple[float, float, float]) -> Tuple[float, float, float]:
@@ -311,12 +316,31 @@ def calculate_lot_and_risk(entry: float, sl: float, sym_cfg: Dict[str, Any],
     actual_pct = (actual_risk / max(balance, EPS)) * 100.0
     margin = (lot * contract * entry) / lev
     margin_pct = (margin / max(balance, EPS)) * 100.0
+    def _requant(x: float) -> float:
+        return quantize_lot(x, float(sym_cfg["lot_min"]), float(sym_cfg["lot_step"]),
+                            float(sym_cfg["lot_max"]))
     if actual_pct > float(GLOBAL_CONFIG["max_actual_risk_pct"]):
-        return lot, round(actual_risk, 3), round(actual_pct, 2), round(margin, 3), False, \
-               f"RISK_CAP({actual_pct:.2f}%)"
+        cap_usd = balance * float(GLOBAL_CONFIG["max_actual_risk_pct"]) / 100.0
+        lot2 = _requant(cap_usd / max(risk_per_lot, EPS))
+        if lot2 <= 0:
+            return lot, round(actual_risk, 3), round(actual_pct, 2), round(margin, 3), False, \
+                   f"RISK_CAP({actual_pct:.2f}%)"
+        lot = lot2
+        actual_risk = lot * risk_per_lot
+        actual_pct = (actual_risk / max(balance, EPS)) * 100.0
+        margin = (lot * contract * entry) / lev
+        margin_pct = (margin / max(balance, EPS)) * 100.0
     if margin_pct > float(GLOBAL_CONFIG["max_margin_usage_pct"]):
-        return lot, round(actual_risk, 3), round(actual_pct, 2), round(margin, 3), False, \
-               f"MARGIN_HIGH({margin_pct:.1f}%)"
+        max_margin_usd = balance * float(GLOBAL_CONFIG["max_margin_usage_pct"]) / 100.0
+        max_lot = max_margin_usd * lev / max(contract * entry, EPS)
+        lot2 = _requant(min(lot, max_lot))
+        if lot2 <= 0 or lot2 >= lot:
+            return lot, round(actual_risk, 3), round(actual_pct, 2), round(margin, 3), False, \
+                   f"MARGIN_HIGH({margin_pct:.1f}%)"
+        lot = lot2
+        actual_risk = lot * risk_per_lot
+        actual_pct = (actual_risk / max(balance, EPS)) * 100.0
+        margin = (lot * contract * entry) / lev
     return lot, round(actual_risk, 3), round(actual_pct, 2), round(margin, 3), True, "OK"
 
 
@@ -398,7 +422,7 @@ class SignalDatabase:
         if not row: return True, "OK"
         try:
             last = datetime.fromisoformat(str(row["last_signal_utc"]).replace("Z", "+00:00"))
-        except ValueError:
+        except (ValueError, TypeError):
             return True, "OK"
         elapsed = (utc_now() - last).total_seconds() / 60.0
         if elapsed < cd_min:
@@ -631,19 +655,21 @@ def sanitize(raw: pd.DataFrame, sym: str, tf: str, cfg: Dict,
     df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
     df = df[(df["open"] > 0) & (df["high"] > 0) & (df["low"] > 0) & (df["close"] > 0)]
     df = df.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
+    max_jump = float(cfg.get("max_single_bar_jump_pct", 0.05)) / 100.0
+    prev_c = df["close"].shift(1)
+    jump = ((df["open"] - prev_c) / prev_c.replace(0, np.nan)).abs()
+    n_bad = int((jump > max_jump).fillna(False).sum())
+    if n_bad > 0:
+        df = df[(jump.fillna(0) <= max_jump)].reset_index(drop=True)
+        logger.info("SANITIZE %s/%s: drop %d roll-gap bars", sym, tf, n_bad)
     if len(df) < MIN_BARS_REQUIRED[tf]: return None, f"FEW({len(df)})"
     if abs(basis) > EPS:
         for c in ("open", "high", "low", "close"): df[c] = df[c] + basis
     df["high"] = np.maximum(df["high"], np.maximum(df["open"], df["close"]))
     df["low"] = np.minimum(df["low"], np.minimum(df["open"], df["close"]))
     tick = float(cfg["tick_size"])
-    if df["volume"].isna().all() or (df["volume"].fillna(0) <= 0).all():
-        br = (df["high"] - df["low"]).abs()
-        mr = max(float(br.median()), tick)
-        df["volume"] = ((br / mr) * 150.0 + 50.0).round(2)
-    else:
-        mv = float(df["volume"].dropna().median()) if not df["volume"].dropna().empty else 100.0
-        df["volume"] = df["volume"].fillna(max(mv, 1.0)).clip(lower=1.0)
+    df["volume"] = pd.to_numeric(df.get("volume", np.nan), errors="coerce").fillna(0.0)
+    df.attrs["has_volume"] = bool((df["volume"] > 0).mean() >= 0.8)
     tf_sec = TIMEFRAME_SECONDS[tf]
     age = (utc_now() - df["timestamp"].iloc[-1].to_pydatetime()).total_seconds()
     max_age = (tf_sec * MAX_STALE_MULTIPLIER + 180.0 + delay) if market_open else MAX_WEEKEND_STALE_SEC
@@ -682,7 +708,8 @@ def fetch_tfs(sym: str, tfs: List[str], cfg: Dict, market_open: bool,
                                      basis=basis, delay=delay)
                 if clean is not None:
                     loaded = clean
-                    sources[tf] = "YAHOO_ADJ"
+                    sources[tf] = "YAHOO_ADJ" + ("" if clean.attrs.get("has_volume", False)
+                                                  else "|NO_VOLUME")
                 else: reasons.append(f"YAHOO:{r}")
         if loaded is None:
             auditor.log("DATA", sym, "ALL", tf, "OUTAGE", "; ".join(reasons))
@@ -777,7 +804,7 @@ def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
     out["vol_z"] = ((v - vm) / (vs + EPS)).fillna(0)
     tp = (h + l + c) / 3.0
     out["rvwap24"] = ((tp * v).rolling(24, min_periods=5).sum()
-                       / (v.rolling(24, min_periods=5).sum() + EPS)).fillna(c)
+                       / (v.rolling(24, min_periods=5).sum() + EPS)).replace(0.0, np.nan).fillna(c)
     out["vwap_dist_atr"] = (c - out["rvwap24"]) / (out["atr14"] + EPS)
     nm = (c - c.shift(20)).abs()
     pl = c.diff().abs().rolling(20, min_periods=10).sum()
@@ -1029,6 +1056,8 @@ def _sig_c_breakout(p_df, c_df, m_df, eur_df, idx, sym_cfg, mode_cfg, params):
         return {"decision": "NO_SIGNAL", "reason": "KILLZONE"}
     regime = classify_regime(row)
     if regime != "COMPRESSION": return {"decision": "NO_SIGNAL", "reason": f"REGIME_{regime}"}
+    if not bool(p_df.attrs.get("has_volume", True)):
+        return {"decision": "NO_SIGNAL", "reason": "NO_REAL_VOLUME"}
     close = float(row["close"]); atr = float(row["atr14"])
     high_prior = float(row["high_20_prior"]); low_prior = float(row["low_20_prior"])
     vol_z = float(row["vol_z"])
@@ -1139,12 +1168,11 @@ def simulate(p_df, c_df, m_df, eur_df, start, end, sym_cfg, mode_cfg, strategy, 
                 rejections[key] = rejections.get(key, 0) + 1
             i += 1; continue
         direction = sig["direction"]
-        next_open = float(p_df["open"].iloc[i + 1])
-        if not (sig["entry_min"] <= next_open <= sig["entry_max"]):
+        fill = sig["entry"] + cost_half if direction == "BUY" else sig["entry"] - cost_half
+        if not (sig["entry_min"] - tick <= fill <= sig["entry_max"] + tick):
             if rejections is not None:
                 rejections["FILL_MISS"] = rejections.get("FILL_MISS", 0) + 1
             i += 1; continue
-        fill = next_open + cost_half if direction == "BUY" else next_open - cost_half
         sl = float(sig["sl"]); tp1, tp2, tp3 = float(sig["tp1"]), float(sig["tp2"]), float(sig["tp3"])
         risk = abs(fill - sl)
         if risk <= EPS: i += 1; continue
@@ -1219,7 +1247,7 @@ def simulate(p_df, c_df, m_df, eur_df, start, end, sym_cfg, mode_cfg, strategy, 
     wins = sum(1 for r in trade_rs if r > 0)
     gw = sum(r for r in trade_rs if r > 0)
     gl = abs(sum(r for r in trade_rs if r < 0))
-    pf = gw / gl if gl > EPS else (3.0 if gw > 0 else 0.0)
+    pf = gw / gl if gl > EPS else (1.0 if gw > 0 else 0.0)
     exp = float(np.mean(trade_rs)) if trades > 0 else 0.0
     std = float(np.std(trade_rs, ddof=1)) if trades > 1 else 0.0
     t = (exp / (std / math.sqrt(trades) + EPS)) if trades > 1 else 0.0
@@ -1386,9 +1414,21 @@ def _tg(method, payload=None, files=None, timeout=12.0):
     return None
 
 
+def _chat_allowed(chat: str) -> bool:
+    allowed = GLOBAL_CONFIG["telegram_allowed_chats"]
+    if not allowed:
+        logger.warning("TELEGRAM_ALLOWED_CHATS kosong — perintah Telegram DITOLAK "
+                       "(set daftar chat_id dipisah koma).")
+        return False
+    return chat in {c.strip() for c in allowed.split(",") if c.strip()}
+
+
 def tg_send(text, chat_id=None):
     chat = (chat_id or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
     if not chat: return False
+    if not _chat_allowed(chat):
+        logger.warning("tg_send ditolak: chat %s tidak di-whitelist", chat)
+        return False
     return _tg("sendMessage", {"chat_id": chat, "text": text,
                                 "parse_mode": "HTML",
                                 "disable_web_page_preview": True}) is not None
@@ -1550,6 +1590,10 @@ def poll_tg(db, auditor):
         msg = upd.get("message") or {}
         text = str(msg.get("text") or "").strip().lower()
         chat = str((msg.get("chat") or {}).get("id", "")).strip()
+        if not _chat_allowed(chat):
+            logger.warning("poll_tg: perintah dari chat tak dikenal ditolak")
+            if uid > 0: db.set_state("tg_id", str(uid))
+            continue
         try:
             if text in ("/check", "/status"):
                 if chat: tg_send(fmt_check(db), chat_id=chat)
@@ -1636,11 +1680,13 @@ def run_mode(sym, mode, sym_cfg, mode_cfg, frames, eur, db, auditor, events, fre
         c = _load_raw(db, sym, tf, ttl=raw_ttl)
         if c is None:
             c = frames[tf].copy(); _cache_raw(db, sym, tf, c)
+        c.attrs["has_volume"] = bool((c["volume"] > 0).mean() >= 0.8)
         return c
     v_p = compute_indicators(load_cache(p_tf), ts)
     v_c = compute_indicators(load_cache(c_tf), ts)
     v_m = compute_indicators(load_cache(m_tf), ts) if m_tf else None
     p_df = compute_indicators(frames[p_tf], ts)
+    p_df.attrs["has_volume"] = bool(frames[p_tf].attrs.get("has_volume", True))
     c_df = compute_indicators(frames[c_tf], ts)
     m_df = compute_indicators(frames[m_tf], ts) if m_tf else None
     strategy_summaries, strategy_params, healthy_strategies = {}, {}, []
@@ -1697,6 +1743,9 @@ def run_mode(sym, mode, sym_cfg, mode_cfg, frames, eur, db, auditor, events, fre
             continue
         if db.count_today() >= GLOBAL_CONFIG["max_daily_signals_total"]:
             auditor.log("DAILY", sym, mode, p_tf, "BLOCK", "MAX_DAILY")
+            if catchup:
+                for k in bar_indices[bar_indices.index(idx):]:
+                    advance_watermark(db, sym, p_tf, k, p_df)
             return last_emitted_sig
         strat_name = sig["strategy"]
         ok, cd = db.check_cooldown(sym, mode, strat_name, direction,
@@ -1728,11 +1777,17 @@ def run_mode(sym, mode, sym_cfg, mode_cfg, frames, eur, db, auditor, events, fre
                      "risk_pct": sig["risk_pct"], "regime": sig["regime"],
                      "bar_ts": sig.get("bar_ts_utc")})
         try:
-            text = fmt_signal(sig, int(sym_cfg["digits"]))
-            tg_send(text); dc_send(text)
-            emitted_count += 1
-            if catchup and emitted_count > 1:
-                time.sleep(float(GLOBAL_CONFIG["telegram_throttle_sec"]))
+            age_min = (utc_now() - bar_ts_py).total_seconds() / 60.0
+            notify = (not catchup) or (age_min <= float(GLOBAL_CONFIG["stale_signal_warn_min"]))
+            if notify:
+                text = fmt_signal(sig, int(sym_cfg["digits"]))
+                tg_send(text); dc_send(text)
+                emitted_count += 1
+                if catchup and emitted_count > 1:
+                    time.sleep(float(GLOBAL_CONFIG["telegram_throttle_sec"]))
+            else:
+                auditor.log("EMIT", sym, mode, p_tf, "DB_ONLY",
+                            f"stale catchup signal ({age_min:.0f}m) — DB only")
         except Exception as exc: logger.exception("notify: %s", exc)
         last_emitted_sig = sig
         if catchup: advance_watermark(db, sym, p_tf, idx, p_df)
@@ -1824,6 +1879,14 @@ def main():
     ap.add_argument("--reset-strategy-cache", action="store_true")
     ap.add_argument("--reset-watermark", action="store_true")
     args = ap.parse_args()
+
+    lock_path = GLOBAL_CONFIG["db_path"] + ".lock"
+    lock_f = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        logger.error("Run lain masih aktif (lock: %s) — keluar.", lock_path)
+        sys.exit(0)
 
     if args.validate_only:
         GLOBAL_CONFIG["emit_signals"] = False
