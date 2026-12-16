@@ -98,15 +98,7 @@ jobs:
         if: always()
         env:
           DB_PATH: data/trading_signals.db
-        run: |
-          python3 - <<'PY'
-          import os, sqlite3
-          p = os.getenv("DB_PATH", "data/trading_signals.db")
-          if os.path.exists(p):
-              con = sqlite3.connect(p, timeout=30.0)
-              con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-              con.close()
-          PY
+        run: python3 -c "import os, sqlite3; p = os.getenv('DB_PATH', 'data/trading_signals.db'); con = sqlite3.connect(p, timeout=30.0) if os.path.exists(p) else None; con.execute('PRAGMA wal_checkpoint(TRUNCATE);') if con else None; con.close() if con else None"
 
       - name: Save SQLite DB & chart cache
         if: always()
