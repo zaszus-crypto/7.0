@@ -6,6 +6,14 @@ Strategies:
   B. RANGE_MEAN_REVERSION (Bollinger/Z-score excursion wick + RSI rejection)
   C. VOLATILITY_BREAKOUT  (Prior-squeeze history + 10-bar box expansion)
 
+Hardening vs V8.1 (V8.2):
+  - Killzone DST-aware: jendela sesi didefinisikan di America/New_York
+    (tidak lagi bergeser 1 jam saat daylight saving, sesi NY AM utuh)
+  - ALLOW_MIN_LOT_BREACH: akun kecil tidak lagi memblokir 100% sinyal
+    karena lantai lot broker; lot minimum tetap dipakai + margin cap
+  - Parser env anti-crash (RISK_PER_TRADE_PCT dsb. salah format tetap aman)
+  - Cache kalender berita fallback dibatasi 24 jam (blackout tetap efektif)
+
 Hardening vs V8.0:
   - Basis kalibrasi BBO dibatasi ketat (MAX_BASIS_ABS, default $5, bukan $150)
   - Fallback UNCALIBRATED saat BBO mati (tidak blind total); REQUIRE_BBO utk strict
@@ -56,7 +64,7 @@ import requests
 
 EPS = 1e-10
 NY_TZ = ZoneInfo("America/New_York")
-STRATEGY_LOGIC_VERSION = "v8.1-2026-12-08-hardened"
+STRATEGY_LOGIC_VERSION = "v8.2-2026-12-16-killzone-et"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -68,12 +76,24 @@ def _env_bool(name: str, default: bool) -> bool:
 
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name)
-    return default if raw is None or raw.strip() == "" else int(raw)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(float(raw.strip()))
+    except ValueError:
+        logging.getLogger("quant_signal_bot").warning("ENV %s=%r tidak valid, pakai default %s", name, raw, default)
+        return default
 
 
 def _env_float(name: str, default: float) -> float:
     raw = os.getenv(name)
-    return default if raw is None or raw.strip() == "" else float(raw)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw.strip().replace(",", "."))
+    except ValueError:
+        logging.getLogger("quant_signal_bot").warning("ENV %s=%r tidak valid, pakai default %s", name, raw, default)
+        return default
 
 
 GLOBAL_CONFIG: Dict[str, Any] = {
@@ -103,6 +123,7 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "enforce_oos_gate": _env_bool("ENFORCE_OOS_GATE", True),
     "enable_news_blackout": _env_bool("ENABLE_NEWS_BLACKOUT", True),
     "strict_eurusd_filter": _env_bool("STRICT_EURUSD_FILTER", False),
+    "allow_min_lot_breach": _env_bool("ALLOW_MIN_LOT_BREACH", False),
     "enable_catchup": _env_bool("ENABLE_CATCHUP", True),
     "catchup_max_bars": max(0, _env_int("CATCHUP_MAX_BARS", 1)),
     "force_revalidate": _env_bool("FORCE_REVALIDATE", False),
@@ -141,7 +162,8 @@ EURUSD_CFG: Dict[str, Any] = {
 MODE_CONFIG: Dict[str, Dict[str, Any]] = {
     "SCALP": {
         "label": "SCALP", "primary_tf": "M15", "context_tf": "H1", "macro_tf": "H4",
-        "killzone": [(7, 0, 11, 0), (12, 30, 17, 0), (18, 30, 20, 45)],
+        # Waktu ET (New York): London KZ 02:00-06:00, NY AM 07:30-12:00, PM 13:30-15:45.
+        "killzone": [(2, 0, 6, 0), (7, 30, 12, 0), (13, 30, 15, 45)],
         "tp_weights": (0.40, 0.35, 0.25), "max_sl_atr_mult": 2.4,
         "entry_zone_atr_mult": 0.25, "entry_zone_max_pct": 0.0035,
         "max_hold_bars": 28, "cooldown_bars": 2,
@@ -150,7 +172,8 @@ MODE_CONFIG: Dict[str, Dict[str, Any]] = {
     },
     "SWING": {
         "label": "SWING", "primary_tf": "H1", "context_tf": "H4", "macro_tf": None,
-        "killzone": [(6, 0, 20, 30)],
+        # Waktu ET (New York): sesi London-NY gabungan.
+        "killzone": [(1, 0, 15, 30)],
         "tp_weights": (0.35, 0.35, 0.30), "max_sl_atr_mult": 2.5,
         "entry_zone_atr_mult": 0.28, "entry_zone_max_pct": 0.0055,
         "max_hold_bars": 48, "cooldown_bars": 2,
@@ -260,7 +283,10 @@ def is_market_open(market_type: str, now_dt: Optional[datetime] = None) -> Tuple
 
 
 def in_killzone(dt_utc: datetime, windows: List[Tuple[int, int, int, int]]) -> bool:
-    hm = (dt_utc.hour, dt_utc.minute)
+    """Killzone didefinisikan dalam America/New_York (DST-aware, sesi riil London/NY)."""
+    if dt_utc.tzinfo is None:
+        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+    hm = (dt_utc.astimezone(NY_TZ).hour, dt_utc.astimezone(NY_TZ).minute)
     return any((h1, m1) <= hm <= (h2, m2) for h1, m1, h2, m2 in windows)
 
 
@@ -324,6 +350,15 @@ def calculate_lot_and_risk(
     margin = (lot * contract * entry) / lev
     margin_pct = (margin / max(balance, EPS)) * 100.0
     if actual_pct > float(GLOBAL_CONFIG["max_actual_risk_pct"]):
+        # Lot sudah di lantai lot_min: tidak bisa dikecilkan lagi. Jika
+        # ALLOW_MIN_LOT_BREACH aktif, sinyal tetap dilepas dengan lot minimum
+        # (margin cap tetap berlaku) daripada memblokir semua sinyal di akun kecil.
+        if (
+            GLOBAL_CONFIG.get("allow_min_lot_breach")
+            and lot <= float(sym_cfg["lot_min"]) + 1e-9
+            and margin_pct <= float(GLOBAL_CONFIG["max_margin_usage_pct"])
+        ):
+            return lot, round(actual_risk, 3), round(actual_pct, 2), round(margin, 3), True, "OK_MIN_LOT"
         return lot, round(actual_risk, 3), round(actual_pct, 2), round(margin, 3), False, f"RISK_CAP({actual_pct:.2f}%)"
     if margin_pct > float(GLOBAL_CONFIG["max_margin_usage_pct"]):
         return lot, round(actual_risk, 3), round(actual_pct, 2), round(margin, 3), False, f"MARGIN_HIGH({margin_pct:.1f}%)"
@@ -511,7 +546,7 @@ def _http_json(url: str, params: Optional[Dict] = None, timeout: float = 12.0) -
     backoff = 1.0
     for _ in range(3):
         try:
-            r = requests.get(url, params=params, timeout=timeout, headers={"User-Agent": "Mozilla/5.0 QuantBot/8.0"})
+            r = requests.get(url, params=params, timeout=timeout, headers={"User-Agent": "Mozilla/5.0 QuantBot/8.2"})
             if r.status_code == 200:
                 return r.json()
             if r.status_code in (429, 500, 502, 503, 504):
@@ -552,10 +587,15 @@ def fetch_news(db: SignalDatabase, auditor: ForensicAuditor) -> List[Dict]:
         db.set_state("ff_ts", utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"))
         return filtered
     auditor.log("NEWS", "ALL", "ALL", "ALL", "WARN", "FF_FETCH_FAIL_USING_CACHE")
-    try:
-        return json.loads(cj) if cj else []
-    except json.JSONDecodeError:
-        return []
+    # Cache cadangan hanya dipakai bila masih relatif segar (<= 24 jam);
+    # cache lebih tua tidak lagi merepresentasikan event minggu ini.
+    if ca and cj:
+        try:
+            if (utc_now() - datetime.fromisoformat(ca.replace("Z", "+00:00"))).total_seconds() <= 24 * 3600:
+                return json.loads(cj)
+        except (ValueError, json.JSONDecodeError):
+            pass
+    return []
 
 
 def check_news(currencies: Tuple[str, ...], events: List[Dict]) -> Tuple[bool, str]:
@@ -1718,7 +1758,7 @@ def render_chart(results: List[Dict[str, Any]], path: str) -> None:
         ax.grid(color="#21262d", lw=0.6)
         ax.legend(loc="upper left", fontsize=7.5, facecolor="#0d1117", edgecolor="#30363d", labelcolor="#c9d1d9")
     fig.suptitle(
-        f"XAUUSD V8.0 Triple-Edge | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"XAUUSD V8.2 Triple-Edge | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
         color="#f0f6fc", fontsize=11, fontweight="bold", y=0.99,
     )
     plt.tight_layout(rect=[0, 0, 1, 0.96])
@@ -1867,7 +1907,7 @@ def fmt_signal(sig: Dict[str, Any], digits: int) -> str:
 
 def fmt_check(db: SignalDatabase) -> str:
     L = [
-        f"📊 <b>BOT V8.0 TRIPLE-EDGE</b> | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"📊 <b>BOT V8.2 TRIPLE-EDGE</b> | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
         "━━━━━━━━━━━━━━━━━━━━━━━━",
         f"💵 ${GLOBAL_CONFIG['account_balance_usd']:.2f} ({GLOBAL_CONFIG['account_type']}) | "
         f"📈 Today: {db.count_today()}/{GLOBAL_CONFIG['max_daily_signals_total']}", "",
@@ -1956,7 +1996,7 @@ def poll_tg(db: SignalDatabase, auditor: ForensicAuditor) -> None:
                 tg_send(fmt_check(db), chat_id=chat)
             elif cmd == "/start":
                 tg_send(
-                    "🤖 <b>XAUUSD V8.0 Triple-Edge</b>\nTrend + Range + Breakout portfolio\n\n"
+                    "🤖 <b>XAUUSD V8.2 Triple-Edge</b>\nTrend + Range + Breakout portfolio\n\n"
                     "/check  — status portfolio\n/chart  — chart equity backtest\n"
                     "/eq 123.45 — set equity riil (lot otomatis ikut)\n"
                     "/reset  — reset strategy cache\n/help   — daftar perintah",
@@ -1971,7 +2011,7 @@ def poll_tg(db: SignalDatabase, auditor: ForensicAuditor) -> None:
                 )
             elif cmd == "/chart":
                 if Path(GLOBAL_CONFIG["chart_path"]).exists():
-                    tg_send_photo(GLOBAL_CONFIG["chart_path"], f"📈 XAUUSD V8.0 — {utc_now().strftime('%Y-%m-%d %H:%M UTC')}", chat_id=chat)
+                    tg_send_photo(GLOBAL_CONFIG["chart_path"], f"📈 XAUUSD V8.2 — {utc_now().strftime('%Y-%m-%d %H:%M UTC')}", chat_id=chat)
                 else:
                     tg_send("⚠️ Chart belum tersedia.", chat_id=chat)
             elif cmd == "/reset":
@@ -2271,7 +2311,7 @@ def run_self_test() -> int:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="XAUUSD V8.0 Triple-Edge Portfolio Bot")
+    ap = argparse.ArgumentParser(description="XAUUSD V8.2 Triple-Edge Portfolio Bot")
     ap.add_argument("--once", action="store_true", help="Jalankan satu siklus lalu keluar")
     ap.add_argument("--validate-only", action="store_true", help="Hanya validasi strategy (tanpa emit signal)")
     ap.add_argument("--force-revalidate", action="store_true", help="Abaikan cache validasi (paksa hitung ulang)")
@@ -2291,7 +2331,7 @@ def main() -> None:
     margin_pct = (margin_01 / max(float(GLOBAL_CONFIG["account_balance_usd"]), EPS)) * 100.0
 
     logger.info("╔══════════════════════════════════════════════════════════╗")
-    logger.info("║  XAUUSD V8.0 — INSTITUTIONAL TRIPLE-EDGE PORTFOLIO       ║")
+    logger.info("║  XAUUSD V8.2 — INSTITUTIONAL TRIPLE-EDGE PORTFOLIO       ║")
     logger.info("║  Trend Continuation + Range MR + Squeeze Breakout        ║")
     logger.info("╚══════════════════════════════════════════════════════════╝")
     logger.info("Account : %s | Balance: $%.2f | Risk/trade: %.2f%%", GLOBAL_CONFIG["account_type"], GLOBAL_CONFIG["account_balance_usd"], GLOBAL_CONFIG["risk_per_trade_pct"])

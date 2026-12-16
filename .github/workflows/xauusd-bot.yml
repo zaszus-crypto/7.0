@@ -1,8 +1,11 @@
 name: XAUUSD Signal Bot
 
+# LEGACY (V5.2.2) — jadwal dinonaktifkan.
+# Bot V8.2 (bot.yml, python bot.py) sudah menggantikan bot ini.
+# Menjalankan keduanya bersamaan mengirim sinyal ganda/konflik ke Telegram.
+# Untuk memakai kembali: hapus baris "workflow_dispatch:" di bawah dan
+# kembalikan blok "schedule" (jadwal terjadwal) yang diinginkan.
 on:
-  schedule:
-    - cron: '2,12,22,32,42,52 * * * *'
   workflow_dispatch:
     inputs:
       mode:

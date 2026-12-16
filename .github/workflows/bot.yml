@@ -72,6 +72,9 @@ jobs:
           SLIPPAGE_PTS_XAUUSD: ${{ vars.SLIPPAGE_PTS_XAUUSD || '15' }}
           ENFORCE_OOS_GATE: ${{ vars.ENFORCE_OOS_GATE || 'true' }}
           ENABLE_NEWS_BLACKOUT: ${{ vars.ENABLE_NEWS_BLACKOUT || 'true' }}
+          # Lot minimum tetap dipakai bila lantai lot broker > target risiko
+          # (akun kecil). Set vars.ALLOW_MIN_LOT_BREACH=false untuk menolak.
+          ALLOW_MIN_LOT_BREACH: ${{ vars.ALLOW_MIN_LOT_BREACH || 'true' }}
           STRICT_EURUSD_FILTER: ${{ vars.STRICT_EURUSD_FILTER || 'false' }}
           ENABLE_CATCHUP: ${{ vars.ENABLE_CATCHUP || 'true' }}
           CATCHUP_MAX_BARS: ${{ vars.CATCHUP_MAX_BARS || '1' }}
